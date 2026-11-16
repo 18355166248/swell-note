@@ -405,7 +405,12 @@ export class TableWidget extends WidgetType {
       this.cleanupCallbacks.add(registerTableWidgetApi(wrapper, this.createMenuApi()))
       this.restoreCellDraft(wrapper)
     }
-    return wrapper
+    // CodeMirror 的块高度测量不包含外边距；用根节点 padding 承载表格间距，
+    // 否则后续正文的坐标会错位，方向键可能跳过正文行或落到表格边缘。
+    const block = document.createElement("div")
+    block.className = "cm-md-table-block"
+    block.appendChild(wrapper)
+    return block
   }
 
   private restoreCellDraft(wrapper: HTMLElement) {

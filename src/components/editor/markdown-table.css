@@ -1,6 +1,7 @@
 /* 表格 Widget 的视觉规则跟随实现就近维护，避免编辑器全局样式继续承担组件细节。 */
 .markdown-editor-shell .cm-content.cm-lineWrapping { width: 100%; min-width: 0; }
-.markdown-editor-shell .cm-md-table-wrap { box-sizing: border-box; max-width: 100%; min-width: 0; margin: 8px 0; cursor: text; border: 1px solid var(--border); border-radius: 9px; background: var(--background); }
+.markdown-editor-shell .cm-md-table-block { box-sizing: border-box; padding: 8px 0; min-width: 0; }
+.markdown-editor-shell .cm-md-table-wrap { box-sizing: border-box; max-width: 100%; min-width: 0; margin: 0; cursor: text; border: 1px solid var(--border); border-radius: 9px; background: var(--background); }
 /* 选区建立后焦点由 wrapper 承接键盘事件，选中高亮本身即焦点指示，不再描边。 */
 .markdown-editor-shell .cm-md-table-wrap:focus { outline: none; }
 .markdown-editor-shell .cm-md-table-wrap[data-width-mode="content"] { width: fit-content; max-width: 100%; }

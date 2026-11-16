@@ -790,7 +790,7 @@ const markdownLinkKeymap = Prec.high(keymap.of([
 ]))
 
 // 表格整块替换属于块级装饰，CodeMirror 要求块级装饰由 StateField 提供，插件只能携带行内装饰。
-type TableBlock = { from: number; source: string; to: number; referenceDefinitions?: ReturnType<typeof documentReferenceDefinitions> }
+type TableBlock = { from: number; source: string; to: number; displayTo: number; referenceDefinitions?: ReturnType<typeof documentReferenceDefinitions> }
 
 function collectTableBlocks(state: EditorState): TableBlock[] {
   const blocks: TableBlock[] = []
@@ -803,7 +803,11 @@ function collectTableBlocks(state: EditorState): TableBlock[] {
       const lastLine = state.doc.lineAt(node.to)
       const source = state.sliceDoc(firstLine.from, lastLine.to)
       if (!parseMarkdownTable(source)) return
-      blocks.push({ from: firstLine.from, source, to: lastLine.to, referenceDefinitions: source.includes("[") ? documentReferenceDefinitions(state.doc) : undefined })
+      // 第一条空白行是 Markdown 结束表格所必需的结构，不作为可见正文行。
+      // 文末唯一空行仍保留为输入入口；多余空行属于用户留白，不能一起隐藏。
+      const separator = lastLine.number < state.doc.lines ? state.doc.line(lastLine.number + 1) : null
+      const displayTo = separator && !separator.text.trim() && separator.number < state.doc.lines ? separator.to : lastLine.to
+      blocks.push({ from: firstLine.from, source, to: lastLine.to, displayTo, referenceDefinitions: source.includes("[") ? documentReferenceDefinitions(state.doc) : undefined })
       return false
     },
   })
@@ -843,7 +847,7 @@ const preserveTableParagraphBoundary = EditorState.transactionFilter.of((transac
 // 撤销等带来的等长改写，导致表格继续渲染旧内容。
 function tableBlocksKey(blocks: TableBlock[], readOnly: boolean, tableStorageKey?: string) {
   // 同文表格换笔记时资源与宽度偏好身份仍会改变，不能只靠源码判断是否刷新。
-  return `${JSON.stringify(tableStorageKey)}|${readOnly ? "locked" : "editable"}|${blocks.map((block) => `${block.from}:${block.to}:${block.source.length}:${block.source}:${JSON.stringify([...block.referenceDefinitions ?? []])}`).join("|")}`
+  return `${JSON.stringify(tableStorageKey)}|${readOnly ? "locked" : "editable"}|${blocks.map((block) => `${block.from}:${block.to}:${block.displayTo}:${block.source.length}:${block.source}:${JSON.stringify([...block.referenceDefinitions ?? []])}`).join("|")}`
 }
 
 // 块级替换会把紧贴它两端的插入并进自己的范围：在表格末尾换行或补空行后，
@@ -858,7 +862,7 @@ function tableDecorationsDrifted(state: EditorState, blocks: TableBlock[]) {
     ranges.push({ from, to })
   })
   if (ranges.length !== blocks.length) return true
-  return blocks.some((block, index) => ranges[index].from !== block.from || ranges[index].to !== block.to)
+  return blocks.some((block, index) => ranges[index].from !== block.from || ranges[index].to !== block.displayTo)
 }
 
 function tableBlocksDecorations(blocks: TableBlock[], view: EditorView): DecorationSet {
@@ -868,7 +872,7 @@ function tableBlocksDecorations(blocks: TableBlock[], view: EditorView): Decorat
         block: true,
         // 块级替换节点在不同浏览器中通过 posAtDOM 可能映射到范围末端，直接传递解析得到的源码起点。
         widget: new TableWidget(block.source, view, block.from, block.to, { ...view.state.facet(livePreviewOptions), referenceDefinitions: block.referenceDefinitions }, tableIndex),
-      }).range(block.from, block.to),
+      }).range(block.from, block.displayTo),
     ),
     true,
   )

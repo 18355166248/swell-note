@@ -577,15 +577,27 @@ describe("markdown live preview", () => {
     view.dispatch({ changes: { from: tableEnd, insert: "\n\n" } })
 
     let tables: Array<{ from: number; to: number }> = []
-    // 块级替换会把边界处的插入并进自己，装饰重算后范围要收回表格本身。
+    // 装饰只纳入第一条结构空行，文末输入行必须留在网格之外。
     for (let attempt = 0; attempt < 40; attempt += 1) {
       await new Promise((resolve) => setTimeout(resolve, 5))
       tables = collect(view.state.field(tableDecorationsField)).tables
-      if (tables.length === 1 && tables[0].to === tableEnd) break
+      if (tables.length === 1 && tables[0].to === tableEnd + 1) break
     }
     view.destroy()
 
-    expect(tables).toEqual([{ from: tableDoc.indexOf("| 列 A"), to: tableEnd }])
+    expect(tables).toEqual([{ from: tableDoc.indexOf("| 列 A"), to: tableEnd + 1 }])
+  })
+
+  it.each(["\n", "\n\n", "\n\n正文", "\n\n\n正文"])("结构分隔不成为多余可见行，且不进入表格编辑源码：%j", async (suffix) => {
+    const view = createView({ anchor: 0 }, tableDoc + suffix)
+    const decorations = await settleTableDecorations(view)
+    const cursor = decorations.iter()
+    const widget = cursor.value!.spec.widget as TableWidget
+    expect(cursor.to).toBe(tableDoc.length + (suffix === "\n" ? 0 : 1))
+    expect(widget.to).toBe(tableDoc.length)
+    expect(widget.source).toBe(tableDoc.slice(tableDoc.indexOf("| 列 A")))
+    expect(view.state.doc.toString()).toBe(tableDoc + suffix)
+    view.destroy()
   })
 
   it("keeps the rendered table when the cursor enters its source range", async () => {
