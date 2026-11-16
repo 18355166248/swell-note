@@ -1,0 +1,37 @@
+docs/table-interaction-audit-2026-11-05/paragraph-input-position-2026-11-06.md
+  s_4ba930c468955e::t_2f5e8a287118e0 1-21
+docs/table-interaction-audit-2026-11-05/paragraph-navigation-2026-11-06.md
+  s_4ba930c468955e::t_048cb3077c5205 1-30
+docs/table-interaction-audit-2026-11-05/navigation-geometry-before.json
+  s_4ba930c468955e::t_048cb3077c5205 1-155
+e2e/table-paragraph-navigation.spec.ts
+  s_4ba930c468955e::t_323aab1527e6b9 6-47
+  s_4ba930c468955e::t_d21056b7beedcc 1-5
+src/components/editor/markdown-table.css
+  s_4ba930c468955e::t_ec05306b718bb0 3-4
+e2e/table-paragraph-boundary.spec.ts
+  s_4ba930c468955e::t_ec05306b718bb0 13
+  s_4ba930c468955e::t_882321f4774996 4-5,7-10,15,19,26,28-32,37-41
+src/components/editor/markdown-table-widget.ts
+  s_4ba930c468955e::t_ec05306b718bb0 408-413
+src/components/editor/live-preview.test.ts
+  s_4ba930c468955e::t_ff5977057fc23f 580,584,588-600
+src/components/editor/live-preview.ts
+  s_4ba930c468955e::t_4b0ed8befaf10b 793,806-810,850,865,875
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.1",
+  "base_commit_sha": "8860e9ce2c9d8ab5eae2ff132554739fe548d8f2",
+  "prompts": {},
+  "sessions": {
+    "s_4ba930c468955e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1ab8d-54b6-7ff3-b36a-8364e6473616",
+        "model": "gpt-6-astra"
+      },
+      "human_author": "lang.jiang <lang.jiang@ximalaya.com>"
+    }
+  }
+}
