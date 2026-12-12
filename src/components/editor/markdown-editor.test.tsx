@@ -1023,6 +1023,25 @@ describe("MarkdownEditor", () => {
       expect(editorView().state.doc.toString()).toBe("正文新")
     })
 
+    it("图片刚插入就续写，撤销先退文字，再退图片，重做顺序相同", () => {
+      const handle = createRef<MarkdownEditorHandle>()
+      mount(<MarkdownEditor onChange={() => {}} ref={handle} value="" />)
+      const view = editorView()
+      const image = "![图](image.png)\n"
+      act(() => {
+        handle.current!.captureInsertion()!.insert(image)
+        view.dispatch(view.state.replaceSelection("说明"), { userEvent: "input.type" })
+      })
+      act(() => handle.current!.undo())
+      expect(view.state.doc.toString()).toBe(image)
+      act(() => handle.current!.undo())
+      expect(view.state.doc.toString()).toBe("")
+      act(() => handle.current!.redo())
+      expect(view.state.doc.toString()).toBe(image)
+      act(() => handle.current!.redo())
+      expect(view.state.doc.toString()).toBe(image + "说明")
+    })
+
     it("同一个书签只能落笔一次，迟到的重复回调不会重复插入", () => {
       const handle = createRef<MarkdownEditorHandle>()
       const onChange = vi.fn()

@@ -70,6 +70,8 @@ export type AttachmentQueueInsertionStatus =
 export type AttachmentQueueBatch = {
   createdAt: number
   id: string
+  /** 同一批文件的所有重试都指向首次写入，供附件记录按批次展示。 */
+  retryOf?: string
   items: AttachmentQueueItem[]
   /** 正文插入结果，与 item 的文件写入结果独立。 */
   insertion: AttachmentQueueInsertionStatus
@@ -217,8 +219,7 @@ export type AttachmentQueueOptions = {
   write: (target: AttachmentQueueTarget, files: File[]) => Promise<AttachmentWriteResult>
 }
 
-// 已结束的批次保留最近几条就好：它们只是「刚才那批成了/失败了」的凭据，
-// 攒太多会把编辑器顶下去，也可能让人误以为还有活在跑。
+// 普通历史只保留最近几条。仍需重试或补插的批次单独保留，直到恢复或手动移除。
 const MAX_SETTLED_BATCHES = 4
 
 type WrittenReference = { markdown: string; pending: boolean }
@@ -274,11 +275,21 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
     for (const listener of listeners) listener()
   }
 
-  // 只在新批次进来时裁一次，不用每次状态变化都重算已结束批次。
   function trimSettled() {
-    const settled = records.filter(canDismiss)
-    for (const record of settled.slice(0, Math.max(0, settled.length - MAX_SETTLED_BATCHES))) {
-      removeRecord(record)
+    const kept = new Set<BatchRecord>()
+    const settled = records.filter((record) => {
+      if (!canDismiss(record)) return false
+      // 同一批反复重试只需保住一个可用入口。原记录被手动移除后，重试记录仍可接手。
+      const source = record.retrySource ?? record
+      if (kept.has(source)) return true
+      if (!source.batch.items.some((item) => item.status === "failed") && !source.written.some((ref) => ref.pending)) return true
+      kept.add(source)
+      return false
+    })
+    // 近期重试只包含当时失败的文件，保留它的原记录才能显示完整批次。
+    const recentSources = new Set(settled.slice(-MAX_SETTLED_BATCHES).map((record) => record.retrySource))
+    for (const record of settled.slice(0, -MAX_SETTLED_BATCHES)) {
+      if (!recentSources.has(record)) removeRecord(record)
     }
   }
 
@@ -334,7 +345,12 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
       }
       source.batch.status = source.batch.items.some((item) => item.status === "failed") ? "failed"
         : source.batch.items.some((item) => item.status === "cancelled") ? "cancelled" : "done"
+      record.files.clear()
     }
+    // 重试只从原批次读取失败文件，已经成功或取消的图片无需随记录一起常驻。
+    const original = source ?? record
+    for (const item of original.batch.items) if (item.status !== "failed") original.files.delete(item.id)
+    trimSettled()
     emit()
   }
 
@@ -557,6 +573,7 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
     const batch: AttachmentQueueBatch = {
       createdAt: Date.now(),
       id: `attachment-batch-${(sequence += 1)}`,
+      retryOf: retry?.source.batch.id,
       items: input.files.map((file) => ({
         id: `attachment-item-${(sequence += 1)}`,
         name: file.name || "附件",
@@ -591,7 +608,6 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
     const retrySlots = retry ? retry.items.map((item) => retry.source.reuse.get(item.id) ?? null) : undefined
     try { record.insertion = input.insertions.capture({ retry: Boolean(retry), slots: retrySlots }) } catch { /* 无法取得书签时走原笔记追加。 */ }
     records.push(record)
-    trimSettled()
     emit()
     void drain()
     return batch.id

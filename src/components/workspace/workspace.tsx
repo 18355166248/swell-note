@@ -2023,12 +2023,13 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
   }, [findOpen, isSpecialPreview])
   // 剪贴板读取等入队前的错误只属于当前编辑器。写入与重试记录随 App 级队列保留。
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
-  const [attachmentHistoryOpen, setAttachmentHistoryOpen] = useState(false)
+  const [attachmentHistory, setAttachmentHistory] = useState<{ batchId?: string } | null>(null)
   const moreActionsRef = useRef<HTMLButtonElement>(null)
   const attachmentHistoryOpener = useRef<HTMLButtonElement | null>(null)
-  const openAttachmentHistory = (opener: HTMLButtonElement | null) => {
+  const attachmentHistoryTitle = useRef<HTMLHeadingElement>(null)
+  const openAttachmentHistory = (opener: HTMLButtonElement | null, batchId?: string) => {
     attachmentHistoryOpener.current = opener
-    setAttachmentHistoryOpen(true)
+    setAttachmentHistory({ batchId })
   }
   useEffect(() => { setAttachmentError(null) }, [activeCacheId, note.id])
   const batches = useAttachmentQueue(attachmentQueue)
@@ -2250,11 +2251,10 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
         // 队列据此走「追加到原文末尾」的降级，而不是把引用写进当前打开的笔记。
         capture: ({ retry, reinsert, slots }) => editorRef.current?.captureAttachmentInsertion({
           ownerSessionKey,
-          // 重试时不再复用当初的数字偏移（它没有继续映射），改用原批次留下的占位令牌。
-          // 补插是用户的新操作，只取当前光标；不能复用第一次粘贴/拖入的数字坐标。
-          ...(reinsert ? {} : retry
-            ? { retrySlots: slots }
-            : { placeholders: options?.slots, position }),
+          // 图文混排重试用原占位令牌。截图、拖入和选文件没有占位，主动重试与补插一样取当前光标。
+          // 队列为每个失败项都返回一个槽位，不能把截图的 [null] 误当成丢失的富文本占位。
+          ...(retry && options?.slots ? { retrySlots: slots }
+            : retry || reinsert ? {} : { placeholders: options?.slots, position }),
         }) ?? null,
       },
     })
@@ -2810,10 +2810,13 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
                   onEditingTargetChange={setEditingTable}
                   onFormatStateChange={setFormatState}
                   getWikiLinkSuggestions={getWikiLinkSuggestions}
-                  onChange={(content) => onUpdateNote({
-                    content,
-                    preview: buildNotePreview(content, note.format),
-                  })}
+                  onChange={(content, update) => {
+                    // 继续输入后收起上次的剪贴板提示。异步附件回写不代表用户已处理提示。
+                    if (attachmentError && update?.transactions.some((tr) => tr.docChanged && !tr.isUserEvent("input.attachment"))) {
+                      setAttachmentError(null)
+                    }
+                    onUpdateNote({ content, preview: buildNotePreview(content, note.format) })
+                  }}
                   onCursorChange={(line, column) => setCursorPosition({ column, line })}
                   onInsertFiles={canInsertAttachment ? handleInsertFiles : undefined}
                   onPasteError={setAttachmentError}
@@ -2907,8 +2910,12 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
           ) : null}
         </footer>
       ) : null}
-      <Dialog open={attachmentHistoryOpen} onOpenChange={setAttachmentHistoryOpen}>
-        <DialogContent aria-describedby={undefined} className="attachment-history-dialog" onCloseAutoFocus={(event) => {
+      <Dialog open={attachmentHistory !== null} onOpenChange={(open) => { if (!open) setAttachmentHistory(null) }}>
+        <DialogContent aria-describedby={undefined} className="attachment-history-dialog" onOpenAutoFocus={(event) => {
+          // 默认首个按钮可能是取消或移除，打开后再按一次回车不应丢掉恢复入口。
+          event.preventDefault()
+          attachmentHistoryTitle.current?.focus({ preventScroll: true })
+        }} onCloseAutoFocus={(event) => {
           event.preventDefault()
           const article = editorArticleRef.current
           if (!active || !article?.isConnected || article.closest("[inert]")) return
@@ -2917,7 +2924,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
           if (opener && article.contains(opener)) opener.focus({ preventScroll: true })
           else editorRef.current?.focus()
         }}>
-          <DialogHeader><DialogTitle>附件记录</DialogTitle></DialogHeader>
+          <DialogHeader><DialogTitle className="outline-none" ref={attachmentHistoryTitle} tabIndex={-1}>附件记录</DialogTitle></DialogHeader>
           {batches.length ? (
             <AttachmentQueuePanel
               batches={batches}
@@ -2925,6 +2932,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
               onDismiss={attachmentQueue.dismiss}
               onReinsert={attachmentQueue.reinsert}
               onRetry={attachmentQueue.retry}
+              preferredBatchId={attachmentHistory?.batchId}
               references={attachmentQueue.references}
             />
           ) : <p className="text-sm text-muted-foreground">暂无附件记录</p>}

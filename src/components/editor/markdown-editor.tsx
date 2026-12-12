@@ -7,9 +7,9 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffec
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown"
 import { syntaxTree, foldGutter, unfoldAll, codeFolding } from "@codemirror/language"
 import { languages } from "@codemirror/language-data"
-import { undoDepth, redoDepth } from "@codemirror/commands"
+import { isolateHistory, undoDepth, redoDepth } from "@codemirror/commands"
 import { EditorSelection, type EditorState, type Extension, type SelectionRange } from "@codemirror/state"
-import { Direction, EditorView, type DecorationSet, type ViewUpdate, lineNumbers } from "@codemirror/view"
+import { Direction, EditorView, type DecorationSet, type ViewUpdate, keymap, lineNumbers } from "@codemirror/view"
 
 import { writeClipboardText } from "@/services/clipboard/clipboard-text"
 import { collectClipboardFiles, readClipboardContent, readClipboardEvent, validateClipboardFiles } from "@/services/clipboard/clipboard-content"
@@ -26,7 +26,7 @@ import type {
   AttachmentQueueInsertion,
   AttachmentQueueSlot,
 } from "@/services/vault/attachment-queue"
-import { buildLivePreviewDecorationsForRanges, markdownLivePreviewBase, markdownTableEditing, type EditorLinkTap, type LivePreviewOptions } from "./live-preview"
+import { buildLivePreviewDecorationsForRanges, markdownLivePreviewBase, markdownLivePreviewPlugin, markdownTableEditing, type EditorLinkTap, type LivePreviewOptions } from "./live-preview"
 import type { EmbeddedWikiNoteResult } from "./markdown-preview"
 import { wikiLinkCompletion, type WikiLinkSuggestion } from "./wiki-link-completion"
 import { ImageZoomOverlay } from "./image-zoom"
@@ -370,7 +370,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     // （两者都来自 languageExtensions 与 behaviorExtensions，不在这些 Compartment 里）
     // 原样保留。因此切换只是一次 reconfigure，不重建 EditorView、不动文档、不清撤销栈。
     const buildLivePreviewExtensions = useCallback(({ settings }: EditorExtensionContext): Extension => settings.livePreview
-      ? markdownLivePreviewBase(livePreviewOptionsFor(settings, handlers, settings.platform))
+      ? [markdownLivePreviewBase(livePreviewOptionsFor(settings, handlers, settings.platform)), keymap.of([{ key: "End", run: movePastHiddenLineEnd }])]
       : [lineNumbers(), foldGutter()], [])
 
     const buildTableEditingExtensions = useCallback(({ settings }: EditorExtensionContext): Extension => settings.tableEditing
@@ -1041,11 +1041,15 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         // 路由栈会保活上一页编辑器；异步附件可以继续写回它绑定的文档，
         // 但隐藏页绝不能在完成时抢焦点或滚动，否则当前笔记会突然跳动。
         const editorIsActive = !view.dom.closest("[inert]")
-        if (selectionUntouched && editorIsActive) {
-          view.dispatch({ changes: { from, to, insert }, selection: { anchor: from + insert.length }, userEvent: "input.attachment", scrollIntoView: true })
-        } else {
-          view.dispatch({ changes: { from, to, insert }, userEvent: "input.attachment" })
-        }
+        const follow = selectionUntouched && editorIsActive
+        // 图片写入后马上输入说明，第一次撤销只应撤回文字。
+        view.dispatch({
+          changes: { from, to, insert },
+          selection: follow ? { anchor: from + insert.length } : undefined,
+          scrollIntoView: follow,
+          annotations: isolateHistory.of("full"),
+          userEvent: "input.attachment",
+        })
         return true
       }
 
@@ -1165,7 +1169,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
               // 文件顺序可能与 HTML 顺序不同，CodeMirror 的变更区间必须按正文位置排序。
               changes.sort((left, right) => left.from - right.from)
               const changeSet = currentView.state.changes(changes)
-              currentView.dispatch({ changes: changeSet, userEvent: "input.attachment" })
+              currentView.dispatch({ changes: changeSet, annotations: isolateHistory.of("full"), userEvent: "input.attachment" })
               // 自己替换了占位，旧 text/to 已失效；先映射前面其它图片造成的偏移，再登记新范围。
               for (const entry of retained) {
                 entry.mark.from = changeSet.mapPos(entry.mark.from, -1)
@@ -1784,6 +1788,20 @@ function structuralHiddenLineContentStart(text: string) {
     structural = true
   }
   return structural && offset > 0 && offset <= text.length ? offset : null
+}
+
+// 即时预览下 End 可能停在隐藏的闭合标记之前，紧接着回车会把 *** 等拆到下一行。
+// 只跨过实际隐藏的行尾源码，软折行处仍由 CodeMirror 按视觉行移动。
+function movePastHiddenLineEnd(view: EditorView) {
+  const { doc, selection } = view.state
+  if (selection.ranges.length !== 1 || view.state.readOnly) return false
+  const line = doc.lineAt(selection.main.head)
+  const decorations = view.plugin(markdownLivePreviewPlugin)?.decorations
+  if (!decorations || !line.length || !rangeFullyHiddenSourceMarks(decorations, line.to - 1, line.to)) return false
+  const end = view.moveToLineBoundary(selection.main, true).head
+  if (end <= line.from || end >= line.to || !rangeFullyHiddenSourceMarks(decorations, end, line.to)) return false
+  view.dispatch({ selection: EditorSelection.cursor(line.to, -1), scrollIntoView: true, userEvent: "select" })
+  return true
 }
 
 function selectionCoversVisibleLineEnd(decorations: DecorationSet, to: number, lineTo: number) {

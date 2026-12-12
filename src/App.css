@@ -830,30 +830,41 @@ html[data-resizing-pane="true"], html[data-resizing-pane="true"] * { cursor: col
 .attachment-feedback-card[data-busy="true"] { animation: show-attachment-progress 0s 350ms backwards; }
 .attachment-feedback-card[data-busy="true"] > svg { color: var(--muted-foreground); }
 @keyframes show-attachment-progress { from { visibility: hidden; } to { visibility: visible; } }
-.attachment-queue { display: grid; min-width: 0; max-height: min(60dvh,calc(100dvh - var(--keyboard-inset,0px) - 110px)); gap: 8px; overflow-y: auto; overscroll-behavior: contain; }
-.attachment-queue-batch { display: grid; gap: 6px; border: 1px solid var(--border); border-radius: 9px; background: var(--background); padding: 9px 11px; }
-.attachment-queue-head { display: flex; align-items: center; gap: 7px; font-size: 11.5px; font-weight: 620; }
-.attachment-queue-head > .attachment-queue-title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.attachment-queue-target { max-width: 40%; overflow: hidden; color: var(--muted-foreground); font-size: 10.5px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.attachment-history-dialog { max-width: min(460px,calc(100vw - 32px)); }
+.attachment-queue { display: grid; min-width: 0; max-height: min(60dvh,calc(100dvh - var(--keyboard-inset,0px) - 110px)); gap: 10px; overflow-y: auto; overscroll-behavior: contain; }
+.attachment-queue-batch { display: grid; min-width: 0; gap: 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--background); padding: 12px; overflow-wrap: anywhere; }
+.attachment-queue-head { display: flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 620; }
+.attachment-queue-title { min-width: 0; flex: 1; }
+.attachment-queue-target { max-width: 36%; overflow: hidden; color: var(--muted-foreground); font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .attachment-queue-icon { width: 15px; height: 15px; flex: none; color: var(--muted-foreground); }
 .attachment-queue-icon[data-state="done"], .attachment-queue-item-icon[data-state="done"] { color: var(--primary); }
 .attachment-queue-icon[data-state="failed"], .attachment-queue-item-icon[data-state="failed"] { color: var(--destructive); }
-.attachment-queue-action { display: grid; width: 22px; height: 22px; flex: none; place-items: center; border-radius: 5px; color: var(--muted-foreground); }
-.attachment-queue-action:hover { background: var(--muted); color: var(--foreground); }
-.attachment-queue-action > svg { width: 13px; height: 13px; }
-.attachment-queue-items { display: grid; gap: 3px; margin: 0; padding: 0; list-style: none; }
-.attachment-queue-items > li { display: flex; min-width: 0; align-items: center; gap: 7px; font-size: 10.5px; }
+.attachment-queue-action { display: grid; width: 30px; height: 30px; flex: none; place-items: center; margin: -5px -5px -5px 0; border-radius: 6px; color: var(--muted-foreground); }
+.attachment-queue-action:hover, .attachment-queue-dismiss:hover { background: var(--muted); color: var(--foreground); }
+.attachment-queue-action > svg { width: 15px; height: 15px; }
+.attachment-queue-items { display: grid; min-width: 0; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.attachment-queue-items > li { display: flex; min-width: 0; align-items: center; gap: 7px; font-size: 12px; }
 .attachment-queue-name { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attachment-queue-state { flex: none; color: var(--muted-foreground); }
-.attachment-queue-items > li[data-status="failed"] .attachment-queue-state { color: var(--destructive); }
+/* 错误可能包含整段路径。独占一行，避免挤掉文件名或撑宽弹窗。 */
+.attachment-queue-items > li[data-status="failed"] { flex-wrap: wrap; row-gap: 2px; }
+.attachment-queue-items > li[data-status="failed"] .attachment-queue-state { flex-basis: 100%; min-width: 0; padding-left: 20px; color: var(--destructive); }
 .attachment-queue-item-icon { width: 13px; height: 13px; flex: none; color: var(--muted-foreground); }
 .attachment-queue-item-dot { width: 7px; height: 7px; flex: none; margin: 3px; border: 1px solid var(--border); border-radius: 50%; }
-.attachment-queue-notice { margin: 0; color: var(--muted-foreground); font-size: 10.5px; line-height: 1.45; }
-.attachment-queue-retry { display: flex; width: fit-content; align-items: center; gap: 5px; border: 1px solid var(--border); border-radius: 6px; padding: 4px 9px; color: var(--primary); font-size: 10.5px; font-weight: 600; }
+.attachment-queue-notice { margin: 0; color: var(--muted-foreground); font-size: 12px; line-height: 1.5; }
+.attachment-queue-notice summary { width: fit-content; padding-block: 3px; cursor: pointer; }
+.attachment-queue-notice ul { margin-top: 6px; border-left: 2px solid var(--border); padding-left: 8px; }
+.attachment-queue-retry, .attachment-queue-dismiss { display: flex; width: fit-content; min-height: 32px; align-items: center; gap: 6px; border-radius: 7px; padding: 5px 10px; font-size: 12px; }
+.attachment-queue-retry { border: 1px solid var(--border); color: var(--primary); font-weight: 600; }
+.attachment-queue-dismiss { margin-left: auto; color: var(--muted-foreground); }
 .attachment-queue-retry:hover { background: var(--muted); }
 .attachment-queue-retry > svg { width: 12px; height: 12px; }
-.attachment-queue-retry:disabled { cursor: not-allowed; opacity: 0.55; }
+.attachment-queue button:disabled { cursor: not-allowed; opacity: 0.55; }
 .attachment-queue-recovery { display: flex; flex-wrap: wrap; gap: 6px; }
+.attachment-queue-recovery:empty { display: none; }
+@media (pointer: coarse) {
+  .attachment-queue button { min-height: 44px; min-width: 44px; }
+}
 .document-canvas { width: min(100%,var(--editor-page-width,960px)); min-width: 0; max-width: 100%; margin: 0 auto; padding: 48px 56px 80px; }
 .document-title { display: block; box-sizing: border-box; width: 100%; min-height: 1.2em; border: 0; padding: 0; background: transparent; outline: none; color: #1d2530; font: inherit; font-size: clamp(25px,2.3vw,34px); line-height: 1.2; font-weight: 720; letter-spacing: -.035em; overflow: hidden; overflow-wrap: anywhere; resize: none; }
 .document-title[readonly] { cursor: default; }

@@ -50,6 +50,43 @@ function buttonByText(container: HTMLElement, text: string) {
 }
 
 describe("AttachmentQueuePanel", () => {
+  it("正在写入的文件不能中断，只能取消同批尚未开始的文件", () => {
+    const writing = { id: "1", name: "甲.png", size: 1, status: "writing" as const }
+    const waiting = { ...writing, id: "2", name: "乙.png", status: "waiting" as const }
+    const { container, props } = render([
+      batch({ id: "first", items: [writing], status: "writing" }),
+      batch({ id: "second", items: [writing, waiting], status: "writing" }),
+    ])
+    expect(container.querySelectorAll("button")).toHaveLength(1)
+    act(() => buttonByText(container, "取消剩余 1 个")!.click())
+    expect(props.onCancel).toHaveBeenCalledWith("second")
+  })
+
+  it("只有从提示打开时才把对应记录排在前面，其他记录按时间倒序", () => {
+    const records = ["甲", "乙", "丙"].map((id) => batch({ id, target: { ...batch().target, noteTitle: id } }))
+    const titles = (element: HTMLElement) => Array.from(element.querySelectorAll(".attachment-queue-target"), (node) => node.textContent)
+    expect(titles(render(records).container)).toEqual(["丙", "乙", "甲"])
+    expect(titles(render(records, { preferredBatchId: "甲" }).container)).toEqual(["甲", "丙", "乙"])
+  })
+
+  it("同一批重试多次只显示一个恢复入口，可查历次结果，移除后不残留旧入口", () => {
+    const failure = batch({
+      id: "first", status: "failed", insertion: "none", referenceCount: 0, insertedCount: 0, retryableCount: 1,
+      items: [{ id: "1", name: "甲.png", size: 1, status: "failed", error: "空间不足" }],
+    })
+    const { container, props } = render([
+      failure,
+      { ...failure, id: "retry-1", retryOf: failure.id, items: [{ ...failure.items[0], error: "连接中断" }] },
+      { ...failure, id: "retry-2", retryOf: failure.id },
+    ])
+    expect(container.querySelectorAll(".attachment-queue-batch")).toHaveLength(1)
+    expect(container.querySelector("details")?.textContent).toContain("连接中断")
+    act(() => buttonByText(container, "只重试失败的 1 个")!.click())
+    expect(props.onRetry).toHaveBeenCalledWith("first")
+    act(() => buttonByText(container, "移除记录")!.click())
+    expect(vi.mocked(props.onDismiss).mock.calls).toEqual([["first"], ["retry-1"], ["retry-2"]])
+  })
+
   it("引用没进正文时给出「重新插入引用」，点了就交给队列受理", () => {
     const onReinsert = vi.fn()
     const { container } = render([batch({ insertion: "failed", notice: "附件已写入，但正文引用未插入" })], { onReinsert })
