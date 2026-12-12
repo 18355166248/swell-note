@@ -37,6 +37,9 @@ export function buildLocalTrashPath(entryId: string, originalPath: string) {
 export function restoreWebDavNote(snapshot: Note, tombstone?: Note, remotePath = snapshot.remotePath): Note {
   if (!remotePath) throw new Error("无法确定要恢复的笔记路径")
   // 远端删除已完成或新稿从未上传，恢复时不能继续使用旧版本号。
+  if (!tombstone && snapshot.contentLoaded === false) {
+    throw new Error(`《${snapshot.title}》的回收站记录缺少正文，已阻止创建空笔记`)
+  }
   if (!tombstone) return {
     ...snapshot,
     id: `webdav:${remotePath}`,

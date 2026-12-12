@@ -35,6 +35,11 @@ describe("恢复 WebDAV 工作副本", () => {
       .toMatchObject({ syncStatus: "modified", pendingOperation: "move", previousRemotePath: "/old.md" })
   })
 
+  it("旧回收站缺正文时不创建空文件，确实为空的已加载笔记仍可恢复", () => {
+    expect(() => restoreWebDavNote({ ...original, contentLoaded: false, content: "" })).toThrow("缺少正文")
+    expect(restoreWebDavNote({ ...original, contentLoaded: true, content: "" }).pendingOperation).toBe("create")
+  })
+
   it("远端删除完成后改为重新创建", () => {
     expect(restoreWebDavNote(original)).toMatchObject({ pendingOperation: "create", syncStatus: "modified", revision: undefined })
   })

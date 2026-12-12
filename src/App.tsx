@@ -4093,15 +4093,57 @@ function App() {
     }
   }
 
-  const deleteWebDavFolder = (folderPath: string) => {
-    if (activeCacheMeta?.sourceKind !== "webdav" || isRefreshingVault) {
+  const deleteWebDavFolder = async (folderPath: string) => {
+    if (activeCacheMeta?.sourceKind !== "webdav" || isRefreshingVault || isManagingNote || activeSyncRunRef.current || vaultMutationBarrierRef.current) {
       setVaultError("当前状态不能删除该文件夹")
       return
     }
-    const candidates = notes
-      .filter((note) => note.source === "webdav" && note.pendingOperation !== "delete" && noteBelongsToFolder(note, folderPath))
-    const candidateIds = new Set(candidates.map((note) => note.id))
-    if (candidateIds.size === 0) return
+    const cacheId = activeCacheMeta.id
+    const candidates = notes.filter((note) => note.source === "webdav" && note.pendingOperation !== "delete" && noteBelongsToFolder(note, folderPath))
+    if (!candidates.length) return
+    // 目录列表里可能只有摘要。远端删除成功会清除正文缓存，必须先给回收站留一份可恢复的正文。
+    const snapshots = new Map<string, Note>()
+    setIsManagingNote(true)
+    setVaultError(null)
+    try {
+      for (const note of candidates) {
+        if (activeCacheIdRef.current !== cacheId) return
+        if (note.contentLoaded) {
+          snapshots.set(note.id, note)
+          continue
+        }
+        const cached = note.contentCached ? await loadCachedNoteDocument(cacheId, note.id) : null
+        if (cached) {
+          snapshots.set(note.id, { ...hydrateNoteFromCachedDocument(note, cached), readOnly: note.format === "canvas" })
+          continue
+        }
+        if (!vaultSession || !note.remotePath || note.pendingOperation === "create" || note.syncStatus === "modified") {
+          throw new Error(`《${note.title}》缺少可恢复的正文，请先重新连接并打开笔记`)
+        }
+        const path = resolveWebDavPhysicalPath(note.remotePath, pendingDirectoryMovesRef.current, vaultSession)
+        const document = await vaultSession.readTextFile(path)
+        if (note.revision && document.revision !== note.revision) throw new Error(`《${note.title}》远端版本已变更，请先同步`)
+        snapshots.set(note.id, {
+          ...note, ...indexNoteContent(document.content), baseContent: document.content, content: document.content,
+          contentCached: true, contentLoaded: true, readOnly: note.format === "canvas", revision: document.revision,
+          preview: buildNotePreview(document.content, note.format),
+        })
+      }
+      if (activeCacheIdRef.current !== cacheId) return
+      // 等待读取时若笔记已改动或开始同步，不能把旧快照当作最新正文删除。
+      const latest = new Map(notesRef.current.map((note) => [note.id, note]))
+      if (activeSyncRunRef.current || candidates.some((note) => {
+        const current = latest.get(note.id)
+        return !current || current.pendingOperation !== note.pendingOperation || current.localEditSequence !== note.localEditSequence
+          || (current.contentLoaded && current.content !== snapshots.get(note.id)?.content)
+      })) throw new Error("文件夹内容已变化，请重新确认")
+    } catch (error) {
+      if (activeCacheIdRef.current === cacheId) setVaultError(error instanceof Error ? error.message : "未能读取完整正文，文件夹未删除")
+      return
+    } finally {
+      if (activeCacheIdRef.current === cacheId) setIsManagingNote(false)
+    }
+    const candidateIds = new Set(snapshots.keys())
     const createdIds = new Set(notes
       .filter((note) => candidateIds.has(note.id) && note.pendingOperation === "create")
       .map((note) => note.id))
@@ -4110,7 +4152,7 @@ function App() {
       .filter((note) => !createdIds.has(note.id))
       .map((note) => candidateIds.has(note.id)
         ? {
-            ...note,
+            ...snapshots.get(note.id)!,
             operationBeforeDelete: note.pendingOperation === "move" ? "move" as const : undefined,
             pendingOperation: "delete" as const,
             previousRemotePath: note.previousRemotePath ?? note.remotePath,
@@ -4133,7 +4175,7 @@ function App() {
       folderPath,
       id: createTrashId(),
       kind: "folder",
-      notes: candidates,
+      notes: [...snapshots.values()],
       originalPath: folderPath,
       source: "webdav",
     }, ...current])
@@ -4159,7 +4201,7 @@ function App() {
       void deleteLocalFolder(folderPath)
       return
     }
-    deleteWebDavFolder(folderPath)
+    void deleteWebDavFolder(folderPath)
   }
 
   const discardEmptyDraft = async (note: Note) => {
