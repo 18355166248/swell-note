@@ -95,13 +95,14 @@ describe("SelectionActionBar", () => {
     expect(bar.hint()).toBe("")
   })
 
-  it("剪贴板读不到内容时提示用户，而不是静默无反应", async () => {
+  it("编辑器处理粘贴失败时，选区操作条不叠加读剪贴板失败提示", async () => {
     const editor = createEditor({ pasteAtSelection: vi.fn().mockResolvedValue(false) })
     const bar = mount(editor)
 
     await click(bar.button("粘贴")!)
 
-    expect(bar.hint()).toBe("读不到剪贴板内容")
+    expect(editor.pasteAtSelection).toHaveBeenCalledTimes(1)
+    expect(bar.hint()).toBe("")
   })
 
   it("复制失败同样给出提示", async () => {

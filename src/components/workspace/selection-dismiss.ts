@@ -19,5 +19,5 @@ export function isSelectionDismissTap(origin: PointerOrigin | null, end: Pointer
 // 工具栏、查找/替换与任务控件操作时保留正文选区；
 // iOS 在 pointerup 修改原生选区会吞掉随后这一次 click，让关闭查找需要点两次。
 export function keepsSelectionAlive(target: Element | null) {
-  return target?.closest(".selection-action-bar, .formatting-toolbar, .editor-find-bar, .cm-md-task-control, .task-checkbox") != null
+  return target?.closest(".selection-action-bar, .formatting-toolbar, .editor-find-bar, .attachment-feedback, .attachment-history-dialog, .cm-md-task-control, .task-checkbox") != null
 }

@@ -8,13 +8,6 @@ import type { MarkdownEditorHandle } from "@/components/editor/markdown-editor"
 
 export type SelectionAction = "copy" | "cut" | "paste" | "selectAll"
 
-const FAILURE_HINTS: Record<SelectionAction, string> = {
-  copy: "复制失败",
-  cut: "剪切失败",
-  paste: "读不到剪贴板内容",
-  selectAll: "",
-}
-
 // 复制/剪切/粘贴/全选的执行逻辑与失败提示；独立操作条和格式栏的选区模式共用。
 export function useSelectionActions(editorRef: RefObject<MarkdownEditorHandle | null>) {
   const [hint, setHint] = useState("")
@@ -37,10 +30,12 @@ export function useSelectionActions(editorRef: RefObject<MarkdownEditorHandle | 
       editor.selectAll()
       return
     }
-    const done = action === "copy"
-      ? await editor.copySelection()
-      : action === "cut" ? await editor.cutSelection() : await editor.pasteAtSelection()
-    if (!done) showHint(FAILURE_HINTS[action])
+    if (action === "paste") {
+      await editor.pasteAtSelection()
+      return
+    }
+    const done = action === "copy" ? await editor.copySelection() : await editor.cutSelection()
+    if (!done) showHint(action === "copy" ? "复制失败" : "剪切失败")
   }
 
   return { hint, run }

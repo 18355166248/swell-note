@@ -61,7 +61,7 @@ import { lazyWithRetry } from "@/lib/lazy-with-retry"
 import { useStableCallback } from "@/lib/use-stable-callback"
 import type { AttachmentQueue, AttachmentQueueSlotInput } from "@/services/vault/attachment-queue"
 import { attachmentEditorKey } from "@/services/vault/attachment-target"
-import { AttachmentQueuePanel, useAttachmentQueue } from "@/components/workspace/attachment-queue-panel"
+import { AttachmentFeedback, AttachmentQueuePanel, useAttachmentQueue } from "@/components/workspace/attachment-queue-panel"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -2021,14 +2021,23 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
     }
     setFindOpen(true)
   }, [findOpen, isSpecialPreview])
-  // 粘贴/插入时的即时错误（剪贴板读不到、代码块里不能插图等）。写入过程与结果不在这里，
-  // 它们属于队列，由 AttachmentQueuePanel 常驻展示——编辑区卸载也不该让它们消失。
+  // 剪贴板读取等入队前的错误只属于当前编辑器。写入与重试记录随 App 级队列保留。
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
+  const [attachmentHistoryOpen, setAttachmentHistoryOpen] = useState(false)
+  const moreActionsRef = useRef<HTMLButtonElement>(null)
+  const attachmentHistoryOpener = useRef<HTMLButtonElement | null>(null)
+  const openAttachmentHistory = (opener: HTMLButtonElement | null) => {
+    attachmentHistoryOpener.current = opener
+    setAttachmentHistoryOpen(true)
+  }
+  useEffect(() => { setAttachmentError(null) }, [activeCacheId, note.id])
   const batches = useAttachmentQueue(attachmentQueue)
-  // 忙碌态看「这篇笔记是否还有批次在排队或写入」，而不是看本组件的某次 await：
-  // 队列可能正忙在别的笔记上，那时这个工具栏不该被锁住。
-  const attachmentBusy = batches.some((batch) => (batch.status === "queued" || batch.status === "writing")
-    && batch.target.editorSessionKey === (note.editorSessionKey ?? note.id))
+  // 库与笔记共同决定提示归属。历史面板仍能查看和恢复其他笔记发起的批次。
+  const editorSessionKey = note.editorSessionKey ?? note.id
+  const noteBatches = useMemo(() => batches.filter((batch) =>
+    batch.target.cacheId === activeCacheId && batch.target.editorSessionKey === editorSessionKey
+  ), [activeCacheId, batches, editorSessionKey])
+  const attachmentBusy = noteBatches.some((batch) => batch.status === "queued" || batch.status === "writing")
   useEffect(() => { setTagDialogOpen(false); setTagError(null) }, [note.id])
   const saveTags = () => {
     if (writeProtected || viewLocked || !note.contentLoaded || isSpecialPreview) return
@@ -2227,7 +2236,6 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
   const handleInsertFiles = useCallback((files: File[], position?: number, options?: { slots?: readonly AttachmentQueueSlotInput[] }) => {
     if (files.length === 0 || editorReadOnly || !canInsertAttachment) return false
     const targetNoteId = note.id
-    const editorSessionKey = note.editorSessionKey ?? note.id
     // 发起时那篇笔记对应的编辑器 sessionKey，与传给 MarkdownEditor 的完全相同
     // （两处都走 attachmentEditorKey，写法必须一致）。
     // 首次入队同步捕获；之后重试时可能已切笔记，必须继续携带原身份才能拒绝错误落点。
@@ -2251,7 +2259,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
       },
     })
     return true
-  }, [activeCacheId, attachmentQueue, canInsertAttachment, editorReadOnly, note.editorSessionKey, note.id, note.title])
+  }, [activeCacheId, attachmentQueue, canInsertAttachment, editorReadOnly, editorSessionKey, note.id, note.title])
 
   const getWikiLinkSuggestions = useCallback(() => wikiLinkNotes
     .filter((candidate) => candidate.pendingOperation !== "delete" && Boolean(candidate.remotePath))
@@ -2417,7 +2425,8 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
       data-excalidraw={isExcalidraw}
       data-view-mode={isSpecialPreview ? "preview" : noteViewMode}
       onPointerDownCapture={compact ? (event) => {
-        dismissSelectionOriginRef.current = { at: event.timeStamp, x: event.clientX, y: event.clientY }
+        // 这次按下之前就有选区，才可能是在点别处取消。双击或长按刚选出的代码要保留给粘贴。
+        dismissSelectionOriginRef.current = hasSelection ? { at: event.timeStamp, x: event.clientX, y: event.clientY } : null
       } : undefined}
       onPointerUpCapture={compact && hasSelection ? (event) => {
         const origin = dismissSelectionOriginRef.current
@@ -2508,7 +2517,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
           ) : null}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button aria-label="更多操作" size="icon-sm" variant="ghost"><MoreHorizontal /></Button>
+              <Button aria-label="更多操作" ref={moreActionsRef} size="icon-sm" variant="ghost"><MoreHorizontal /></Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               {!isSpecialPreview ? (
@@ -2546,6 +2555,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
                 <DropdownMenuItem onClick={onOpenSourceFile}>打开 / 下载 Excalidraw 原始文件</DropdownMenuItem>
               ) : null}
               <DropdownMenuItem onClick={onExportNote}>导出笔记与附件包</DropdownMenuItem>
+              {batches.length > 0 && <DropdownMenuItem onSelect={() => openAttachmentHistory(moreActionsRef.current)}>附件记录</DropdownMenuItem>}
               {note.source === "webdav" && !isSpecialPreview ? <DropdownMenuItem onClick={() => { if (isSpecialPreview || fileReadOnly || editorRef.current?.commitDrafts()) setOfflineOpen(true) }}>准备当前笔记离线附件</DropdownMenuItem> : null}
               {!isSpecialPreview ? <DropdownMenuItem onClick={() => { if (isSpecialPreview || fileReadOnly || editorRef.current?.commitDrafts()) setDeliveryOpen(true) }}>导出 HTML / 打印</DropdownMenuItem> : null}
               <DropdownMenuItem onClick={() => setFocusMode((value) => !value)}>{focusMode ? "退出专注" : "专注写作"}</DropdownMenuItem>
@@ -2679,19 +2689,6 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
         </div>
       ) : null}
 
-      {attachmentError ? (
-        <p className="attachment-error" role="alert">{attachmentError}</p>
-      ) : null}
-      {/* 队列面板挂在编辑区内部但仍然只读队列状态：批次写完后切走笔记、切阅读态，
-          这些记录会随编辑区一起卸载（用户回来时队列本身还在 App 里，不会丢）。 */}
-      <AttachmentQueuePanel
-        batches={batches}
-        onCancel={(batchId) => attachmentQueue.cancel(batchId)}
-        onDismiss={(batchId) => attachmentQueue.dismiss(batchId)}
-        onReinsert={(batchId) => attachmentQueue.reinsert(batchId)}
-        onRetry={(batchId) => attachmentQueue.retry(batchId)}
-        references={(batchId) => attachmentQueue.references(batchId)}
-      />
       {isExcalidraw ? (
         <div className="excalidraw-workspace">
           <Suspense fallback={<EditorLoadingState label="Excalidraw 画布" />}>
@@ -2807,7 +2804,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
                 */}
                 <MarkdownEditor
                   compact={compact}
-                  sessionKey={attachmentEditorKey(activeCacheId, note.editorSessionKey ?? note.id)}
+                  sessionKey={attachmentEditorKey(activeCacheId, editorSessionKey)}
                   revision={note.revision}
                   onHistoryChange={(undo, redo) => setHistoryState((current) => current.undo === undo && current.redo === redo ? current : { undo, redo })}
                   onEditingTargetChange={setEditingTable}
@@ -2861,6 +2858,16 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
       </aside>}
       </div>}
 
+      <AttachmentFeedback
+        batches={noteBatches}
+        error={attachmentError}
+        onClearError={() => {
+          setAttachmentError(null)
+          // 键盘激活关闭按钮时它将被卸载，把输入还给正文；指针点击保留原来的焦点。
+          if (document.activeElement?.closest(".attachment-feedback")) editorRef.current?.focus()
+        }}
+        onOpen={openAttachmentHistory}
+      />
       {/* 只读笔记没有格式工具栏，选区操作仍需要独立一条（复制/全选可用）；
           可编辑时选区操作并入格式栏同一行，不再额外堆叠 46px。 */}
       {compact && !isSpecialPreview && editorReadOnly ? hasSelection ? (
@@ -2900,6 +2907,29 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
           ) : null}
         </footer>
       ) : null}
+      <Dialog open={attachmentHistoryOpen} onOpenChange={setAttachmentHistoryOpen}>
+        <DialogContent aria-describedby={undefined} className="attachment-history-dialog" onCloseAutoFocus={(event) => {
+          event.preventDefault()
+          const article = editorArticleRef.current
+          if (!active || !article?.isConnected || article.closest("[inert]")) return
+          // 重试成功会移除底部入口。仍在当前页时回到正文，其余情况还给打开记录的按钮。
+          const opener = attachmentHistoryOpener.current
+          if (opener && article.contains(opener)) opener.focus({ preventScroll: true })
+          else editorRef.current?.focus()
+        }}>
+          <DialogHeader><DialogTitle>附件记录</DialogTitle></DialogHeader>
+          {batches.length ? (
+            <AttachmentQueuePanel
+              batches={batches}
+              onCancel={attachmentQueue.cancel}
+              onDismiss={attachmentQueue.dismiss}
+              onReinsert={attachmentQueue.reinsert}
+              onRetry={attachmentQueue.retry}
+              references={attachmentQueue.references}
+            />
+          ) : <p className="text-sm text-muted-foreground">暂无附件记录</p>}
+        </DialogContent>
+      </Dialog>
       <NoteDeliveryDialog open={deliveryOpen} onOpenChange={setDeliveryOpen} content={note.content} title={note.title} documentKey={assetScope} readAsset={onResolveAsset} />
       <NoteOfflineDialog open={offlineOpen} onOpenChange={setOfflineOpen} content={note.content} documentKey={assetScope} readAsset={onResolveAsset} />
       <NoteVersionHistoryDialog

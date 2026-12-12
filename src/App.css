@@ -819,8 +819,18 @@ html[data-resizing-pane="true"], html[data-resizing-pane="true"] * { cursor: col
 .toolbar-divider { width: 1px; height: 17px; margin: 0 4px; background: var(--border); }
 .attachment-file-input { display: none; }
 .attachment-error { margin: 0; border-bottom: 1px solid var(--border); background: color-mix(in oklab,var(--destructive) 9%,white); padding: 8px 16px; color: var(--destructive); font-size: 10.5px; line-height: 1.45; }
-/* 附件写入队列。进度只说「第几个 / 共几个」，不画进度条——底层没有字节进度，画出来的一定是假的。 */
-.attachment-queue { display: grid; max-height: 30vh; gap: 8px; overflow-y: auto; border-bottom: 1px solid var(--border); background: color-mix(in oklab,var(--primary) 4%,white); padding: 10px 16px; }
+/* 锚在正文与底栏之间；键盘弹出时跟着工具栏移动，提示的出现和消失都不改变正文高度。 */
+.attachment-feedback { position: relative; flex: 0 0 0; }
+.attachment-feedback-card { position: absolute; z-index: 1; inset-inline-end: 12px; bottom: 8px; display: flex; align-items: center; gap: 8px; max-width: calc(100% - 24px); border: 1px solid var(--border); border-radius: 10px; padding-inline: 10px 4px; background: var(--popover); box-shadow: 0 2px 10px rgb(0 0 0 / .1); color: var(--popover-foreground); font-size: 12px; overflow-wrap: anywhere; }
+.attachment-feedback-card > svg { flex: none; width: 15px; height: 15px; color: var(--destructive); }
+.attachment-feedback-card button { display: inline-flex; min-height: 36px; flex: none; align-items: center; justify-content: center; gap: 2px; padding-inline: 8px; color: var(--primary); }
+.attachment-feedback-card button > svg { width: 14px; height: 14px; }
+.note-editor[data-compact="true"] .attachment-feedback-card button { min-width: 44px; min-height: 44px; }
+/* 本地小图通常立即写完，稍候再显示进度可避免闪一下。错误提示直接显示。 */
+.attachment-feedback-card[data-busy="true"] { animation: show-attachment-progress 0s 350ms backwards; }
+.attachment-feedback-card[data-busy="true"] > svg { color: var(--muted-foreground); }
+@keyframes show-attachment-progress { from { visibility: hidden; } to { visibility: visible; } }
+.attachment-queue { display: grid; min-width: 0; max-height: min(60dvh,calc(100dvh - var(--keyboard-inset,0px) - 110px)); gap: 8px; overflow-y: auto; overscroll-behavior: contain; }
 .attachment-queue-batch { display: grid; gap: 6px; border: 1px solid var(--border); border-radius: 9px; background: var(--background); padding: 9px 11px; }
 .attachment-queue-head { display: flex; align-items: center; gap: 7px; font-size: 11.5px; font-weight: 620; }
 .attachment-queue-head > .attachment-queue-title { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

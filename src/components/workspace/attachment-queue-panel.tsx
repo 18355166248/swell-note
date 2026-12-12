@@ -1,5 +1,5 @@
 import { useState, useSyncExternalStore } from "react"
-import { AlertCircle, Check, CircleSlash, Copy, LoaderCircle, RotateCcw, TextCursorInput, X } from "lucide-react"
+import { AlertCircle, Check, ChevronRight, CircleSlash, Copy, LoaderCircle, RotateCcw, TextCursorInput, X } from "lucide-react"
 
 import { writeClipboardText } from "@/services/clipboard/clipboard-text"
 import type { AttachmentQueue, AttachmentQueueBatch, AttachmentQueueItem } from "@/services/vault/attachment-queue"
@@ -20,6 +20,33 @@ export function useAttachmentQueue(queue: AttachmentQueue) {
 
 const EMPTY_BATCHES: AttachmentQueueBatch[] = []
 
+/** 成功插入的图片已在正文可见。只有写入中或需要处理时，才在编辑区底部提供队列入口。 */
+export function AttachmentFeedback({ batches, error, onClearError, onOpen }: {
+  batches: AttachmentQueueBatch[]
+  error: string | null
+  onClearError: () => void
+  onOpen: (trigger: HTMLButtonElement) => void
+}) {
+  // 重试链共享剩余失败项，旧记录的 status 可能仍是 failed，以当前可恢复项为准。
+  const issue = error || (batches.some((batch) => !batch.retrying && batch.retryableCount) ? "附件写入失败"
+    : batches.some((batch) => batch.pendingReferenceCount) ? "附件引用未插入" : null)
+  if (!issue && !batches.some((batch) => batch.status === "writing" || batch.status === "queued")) return null
+
+  return (
+    <div className="attachment-feedback">
+      <div className="attachment-feedback-card" data-busy={!issue}>
+        {issue ? <AlertCircle /> : <LoaderCircle className="animate-spin" />}
+        <span role={issue ? "alert" : "status"}>{issue || "正在写入附件"}</span>
+        {error ? (
+          <button aria-label="关闭粘贴提示" onPointerDown={(event) => event.preventDefault()} onClick={onClearError} type="button"><X /></button>
+        ) : (
+          <button aria-label="查看附件记录" onClick={(event) => onOpen(event.currentTarget)} type="button">查看<ChevronRight /></button>
+        )}
+      </div>
+    </div>
+  )
+}
+
 /**
  * 附件写入队列面板。
  *
@@ -38,7 +65,7 @@ export function AttachmentQueuePanel({ batches, onCancel, onDismiss, onReinsert,
   if (batches.length === 0) return null
   return (
     <section aria-label="附件写入队列" className="attachment-queue">
-      {batches.map((batch) => (
+      {batches.slice().reverse().map((batch) => (
         <BatchRow
           batch={batch}
           key={batch.id}

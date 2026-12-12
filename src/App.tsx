@@ -1862,9 +1862,6 @@ function App() {
     } else {
       scheduleLocalSave(note, content)
     }
-    // 走到这里一定是附件回退：原编辑器已卸载，插入位置从书签改成了末尾追加。
-    // 发起上传的编辑器组件可能已卸载，提示放在跨笔记切换存活的库级横幅上，不伪装成原位成功。
-    setVaultError(`「${note.title}」编辑器已切换，附件追加到了笔记末尾`)
   }
 
   /**
@@ -1881,6 +1878,7 @@ function App() {
     // 落点失效时的显式降级：把引用追加到**原笔记**末尾，判断与说明见 resolveAttachmentFallback。
     const { activeCacheMeta } = assetResolverContextRef.current
     try {
+      // 追加位置随批次显示在「附件记录」，切走后的成功写入也不应触发全局错误横幅。
       return resolveAttachmentFallback({
         activeCacheId: activeCacheMeta?.id ?? null,
         content: (noteId) => notesRef.current.find((candidate) => candidate.id === noteId)?.content ?? "",
