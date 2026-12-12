@@ -19,7 +19,7 @@ import { EditorControl } from "./core/editor-control"
 import type { EditorExtensionContext } from "./core/create-editor"
 import type { EditorSettings } from "./core/editor-types"
 import { editorSessionStore, sessionFields } from "./editor-session"
-import { bottomOverlayHeight, scrollCursorIntoView } from "./cursor-visibility"
+import { bottomOverlayHeight, cursorRectAt, scrollCursorIntoView } from "./cursor-visibility"
 import { applyLinkTarget, detectFormatState, focusExistingLinkUrl, linkInsertion, linkTargetAt, linkTargetInText, removeLinkTarget, type EditorFormatState, type EditorLinkTarget, type InlineMarkKind, markdownInputEnhancements, toggleBlockFormat, toggleInlineMark, wrapSelectionAsLink } from "./markdown-input"
 import { createClipboardImageCoverage, htmlToMarkdown, isInlineMarkdownFragment, shouldInsertClipboardImageFiles, type HtmlImagePlaceholder } from "./html-to-markdown"
 import type {
@@ -214,24 +214,29 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     useLayoutEffect(() => {
       const host = hostRef.current
       if (!host) return
-      const runCellHistory = (event: Event, forward: boolean) => {
-        if (!(event.target instanceof HTMLElement) || !event.target.closest(".cm-md-table-cell-input")) return
+      const runHistory = (event: InputEvent | KeyboardEvent, forward: boolean) => {
         const view = controlRef.current?.getView()
-        if (!view || view.state.readOnly || controlRef.current?.isComposing()) return
+        if (!view || !(event.target instanceof HTMLElement)) return
+        if (event.isComposing || controlRef.current?.isComposing() || event instanceof KeyboardEvent && event.keyCode === 229) {
+          // 正文的默认历史处理器也监听 beforeinput。候选未确认时不要让它撤销前一次输入，
+          // 单元格与图片表单仍由各自的原生输入框处理。
+          if (event.target === view.contentDOM) event.stopPropagation()
+          return
+        }
+        if (view.state.readOnly || !event.target.closest(".cm-md-table-cell-input")) return
         // 单元格 textarea 的原生历史在 Tab 提交后就断了；系统撤销与快捷键必须和工具栏走同一份正文历史。
         event.preventDefault()
         event.stopPropagation()
         tableHistory.run(forward)
       }
       const keydown = (event: KeyboardEvent) => {
-        if (event.isComposing || event.keyCode === 229 || event.altKey || !(event.metaKey || event.ctrlKey)) return
+        if (event.altKey || !(event.metaKey || event.ctrlKey)) return
         const key = event.key.toLowerCase()
-        if (key === "z" || key === "y") runCellHistory(event, key === "y" || event.shiftKey)
+        if (key === "z" || key === "y") runHistory(event, key === "y" || event.shiftKey)
       }
       const beforeinput = (event: InputEvent) => {
         // iOS 系统撤销可能只发 beforeinput、不发键盘事件；中文候选词期间仍交给输入法。
-        if (event.isComposing) return
-        if (event.inputType === "historyUndo" || event.inputType === "historyRedo") runCellHistory(event, event.inputType === "historyRedo")
+        if (event.inputType === "historyUndo" || event.inputType === "historyRedo") runHistory(event, event.inputType === "historyRedo")
       }
       host.addEventListener("keydown", keydown, true)
       host.addEventListener("beforeinput", beforeinput, true)
@@ -344,10 +349,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         const viewport = view.dom.closest<HTMLElement>('[data-slot="scroll-area-viewport"]')
         if (!viewport) return false
         // 正文使用外层 ScrollArea，默认 CodeMirror 滚动无法定位屏外命中。
-        // 行块位置在虚拟行尚未挂载时也可用；这里仅滚动，不在测量阶段 dispatch。
-        const block = view.lineBlockAt(range.head)
-        const top = view.documentTop + block.top
-        const bottom = top + block.height
+        const { top, bottom } = cursorRectAt(view, range)
         const visible = viewport.getBoundingClientRect()
         // 手机上键盘之上有格式栏/选区条压底，固定边距会把文末行留在条子后面。
         const bottomMargin = settings.platform === "mobile" ? 24 + bottomOverlayHeight(view.dom) : 24
@@ -418,11 +420,12 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         const position = update.state.selection.main.head
         const line = update.state.doc.lineAt(position)
         handlers.current.onCursorChange?.(line.number, position - line.from + 1)
-        handlers.current.onSelectionChange?.(!update.state.selection.main.empty)
         // 工具栏高亮跟随光标与选区；表格单元格编辑时由单元格自己的汇报接管。
         if (!activeTableEdit(update.view)) handlers.current.onFormatStateChange?.(detectFormatState(update.state))
         // 打字打到可视区边缘、或光标跳到远处时同样要跟过去，否则又落到键盘后面。
-        if (control.getSettings().platform === "mobile" && update.view.hasFocus) scrollCursorIntoView(update.view)
+        if (control.getSettings().platform === "mobile" && update.view.hasFocus && !update.transactions.some((tr) => tr.scrollIntoView)) {
+          scrollCursorIntoView(update.view)
+        }
       }),
       // 行右侧空白落到本行行尾（详见 blankLineEndAt）。用 mouseSelectionStyle 而不是
       // mousedown 处理器：它只替换落点计算，Shift 扩选与多选仍由 CodeMirror 原生驱动。
@@ -684,7 +687,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           // 标记只服务于紧随 ⌘⇧V 的那一次粘贴，任何新按键都说明那一趟已经结束。
           // 必须放在最前面（含无修饰键的按键）：否则标记会一直挂着，被后来的普通粘贴误消费。
           plainPastePendingRef.current = false
-          if (event.isComposing || !(event.metaKey || event.ctrlKey)) return false
+          if (control.isComposing() || event.isComposing || event.keyCode === 229 || !(event.metaKey || event.ctrlKey)) return false
           const key = event.key.toLocaleLowerCase()
           // ⌘/Ctrl+⇧+V：粘贴为纯文本。网页/Office 的富文本剪贴板默认会被转成 Markdown，
           // 想原样保留一段带 * 或列表符号的文字时没有别的入口。macOS 的「粘贴并匹配样式」

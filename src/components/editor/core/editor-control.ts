@@ -485,13 +485,13 @@ export class EditorControl {
   }
 
   undo(): void {
-    if (this.destroyed || this.view.state.readOnly) return
+    if (this.destroyed || this.composing || this.view.state.readOnly) return
     undoCommand(this.view)
     this.view.focus()
   }
 
   redo(): void {
-    if (this.destroyed || this.view.state.readOnly) return
+    if (this.destroyed || this.composing || this.view.state.readOnly) return
     redoCommand(this.view)
     this.view.focus()
   }

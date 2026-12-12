@@ -506,6 +506,40 @@ describe("MarkdownEditor", () => {
     view.destroy()
   })
 
+  it("组合阶段的系统历史和快捷键不会越过候选词撤销正文", () => {
+    mount(<MarkdownEditor onChange={() => {}} value="原文" />)
+    const view = editorView()
+    act(() => {
+      view.dispatch({ changes: { from: 2, insert: "A" }, userEvent: "input.type" })
+      view.contentDOM.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }))
+      view.contentDOM.dispatchEvent(new InputEvent("beforeinput", { inputType: "historyUndo", bubbles: true, cancelable: true }))
+      view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true, cancelable: true }))
+    })
+    expect(view.state.doc.toString()).toBe("原文A")
+    act(() => {
+      view.contentDOM.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }))
+      view.contentDOM.dispatchEvent(new InputEvent("beforeinput", { inputType: "historyUndo", bubbles: true, cancelable: true }))
+    })
+    expect(view.state.doc.toString()).toBe("原文")
+  })
+
+  it.each(["delete.cut", "input.paste"])("%s 后紧接着输入时可以单独撤销并重做", (userEvent) => {
+    const handle = createRef<MarkdownEditorHandle>()
+    mount(<MarkdownEditor ref={handle} onChange={() => {}} value="甲乙" />)
+    const view = editorView()
+    const insert = userEvent === "delete.cut" ? "" : "丙"
+    act(() => {
+      view.dispatch({ changes: { from: 1, to: 2, insert }, userEvent })
+      view.dispatch({ changes: { from: view.state.doc.length, insert: "续写" }, userEvent: "input.type" })
+      handle.current!.undo()
+    })
+    expect(view.state.doc.toString()).toBe("甲" + insert)
+    act(() => handle.current!.undo())
+    expect(view.state.doc.toString()).toBe("甲乙")
+    act(() => handle.current!.redo())
+    expect(view.state.doc.toString()).toBe("甲" + insert)
+  })
+
   it("工具栏复制与剪切使用同一份带 Markdown 前缀的选区文本", async () => {
     const handle = createRef<MarkdownEditorHandle>()
     const writeText = vi.fn().mockResolvedValue(undefined)
