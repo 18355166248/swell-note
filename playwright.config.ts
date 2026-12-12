@@ -1,5 +1,7 @@
 import { defineConfig, devices } from "@playwright/test"
 
+const preview = process.env.SWELL_E2E_PREVIEW === "1"
+
 export default defineConfig({
   expect: { timeout: 8_000 },
   fullyParallel: false,
@@ -13,8 +15,8 @@ export default defineConfig({
     trace: "retain-on-failure",
   },
   webServer: {
-    command: "pnpm dev --host 127.0.0.1 --port 4173",
-    reuseExistingServer: true,
+    command: preview ? "pnpm preview --host 127.0.0.1 --port 4173 --strictPort" : "pnpm dev --host 127.0.0.1 --port 4173",
+    reuseExistingServer: !preview,
     timeout: 120_000,
     url: "http://127.0.0.1:4173",
   },

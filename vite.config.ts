@@ -1,8 +1,10 @@
 /// <reference types="vitest/config" />
+import { createHash } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 
 // @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
@@ -17,9 +19,49 @@ function isOnDemandGrammar(id: string) {
     || /@lezer[/+]/.test(id);
 }
 
+// 首次加载时编辑器预热早于 Service Worker 接管。从实际产物递归收集静态依赖，
+// 只预缓存启动、Markdown 与日历所需资源，按需语言包和绘图工具仍按访问缓存。
+function offlineShell(): Plugin {
+  return {
+    name: "swell-offline-shell",
+    apply: "build",
+    enforce: "post",
+    async writeBundle({ dir }, bundle) {
+      if (!dir) return;
+      const resources = new Set<string>();
+      function collect(file: string) {
+        const chunk = bundle[file];
+        if (!chunk || resources.has(file)) return;
+        resources.add(file);
+        if (chunk.type !== "chunk") return;
+        for (const dependency of chunk.imports) collect(dependency);
+        for (const css of chunk.viteMetadata?.importedCss ?? []) resources.add(css);
+        for (const asset of chunk.viteMetadata?.importedAssets ?? []) {
+          // 公式字体同时提供三套格式，现代浏览器只需预缓存 woff2。
+          if (!/\.(?:ttf|woff)$/.test(asset)) resources.add(asset);
+        }
+      }
+      for (const item of Object.values(bundle)) {
+        if (item.type === "chunk" && (item.isEntry || ["markdown-editor", "markdown-preview", "calendar-page"].includes(item.name))) {
+          collect(item.fileName);
+        }
+      }
+      const html = await readFile(path.join(dir, "index.html"), "utf8");
+      for (const match of html.matchAll(/(?:href|src)="\/(assets\/[^"]+)"/g)) resources.add(match[1]);
+      const script = await readFile(path.join(__dirname, "public/sw.js"), "utf8");
+      const assets = [...resources].sort().map(file => "/" + file);
+      const hash = createHash("sha256").update(html).update(script).update(JSON.stringify(assets));
+      for (const file of ["manifest.webmanifest", "swell-note.svg"]) hash.update(await readFile(path.join(dir, file)));
+      const version = hash.digest("hex").slice(0, 16);
+      const manifest = JSON.stringify({ assets, version });
+      await writeFile(path.join(dir, "sw.js"), `self.swellShell = ${manifest}\n${script}`);
+    },
+  };
+}
+
 // https://vite.dev/config/
 export default defineConfig(async () => ({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), offlineShell()],
   test: {
     // Playwright 用例由独立浏览器运行器执行，不能被 Vitest 当作普通 spec 重复收集。
     exclude: ["e2e/**", "**/node_modules/**", "**/dist/**"],
