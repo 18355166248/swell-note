@@ -47,3 +47,31 @@ test("首次在线启动后断网重载，可打开日历并编辑缓存笔记",
     await context.setOffline(false)
   }
 })
+
+test("离线启动脚本缺失时提示重试，联网后可重新打开缓存正文", async ({ page, context }) => {
+  test.skip(process.env.SWELL_E2E_PREVIEW !== "1", "仅生产构建注册 Service Worker")
+  await seedCapabilityNote(page, "重试后保留的笔记")
+  await page.evaluate(async () => { await navigator.serviceWorker.ready })
+  await expect.poll(() => page.evaluate(() => Boolean(navigator.serviceWorker.controller))).toBe(true)
+  // 模拟浏览器单独清理启动资源。笔记库和离线首页仍保留，不能让启动动画无限循环。
+  const deleted = await page.evaluate(async () => {
+    const key = (await caches.keys()).find(name => name.startsWith("swell-note-shell-"))!
+    const entry = document.querySelector<HTMLScriptElement>('script[type="module"][src]')!
+    return (await caches.open(key)).delete(entry.src, { ignoreVary: true })
+  })
+  expect(deleted).toBe(true)
+  const session = await context.newCDPSession(page)
+  await session.send("Network.clearBrowserCache")
+  await session.detach()
+  await context.setOffline(true)
+  const retry = page.getByRole("button", { name: "重新加载", exact: true })
+  try {
+    await page.reload({ waitUntil: "domcontentloaded" })
+    await expect(retry).toBeVisible()
+    expect(await capabilityContent(page)).toBe("重试后保留的笔记")
+  } finally {
+    await context.setOffline(false)
+  }
+  await retry.click()
+  await expect(page.locator(".note-editor:visible .cm-content")).toContainText("重试后保留的笔记")
+})

@@ -7,6 +7,26 @@
     <meta name="theme-color" content="#3150e8" />
     <script>
       (() => {
+        // 入口模块缺失时 React 无法挂载，由离线首页提供重试入口，不清理本机笔记。
+        function onModuleError(event) {
+          if (!(event.target instanceof HTMLScriptElement) || event.target.type !== "module") return
+          const showRetry = () => {
+            const panel = document.querySelector(".app-bootstrap")
+            if (!panel) return
+            panel.setAttribute("aria-label", "Swell Note 启动失败")
+            panel.querySelector(".app-bootstrap__progress").remove()
+            panel.querySelector("p").textContent = "启动资源加载失败，请检查网络连接后重试。"
+            const retry = panel.querySelector("button")
+            retry.hidden = false
+            retry.addEventListener("click", () => location.reload())
+          }
+          if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", showRetry, { once: true })
+          else showRetry()
+          document.removeEventListener("error", onModuleError, true)
+        }
+        document.addEventListener("error", onModuleError, true)
+        window.addEventListener("load", () => document.removeEventListener("error", onModuleError, true), { once: true })
+
         try {
           // React 挂载前恢复主题，避免深色模式刷新时短暂闪出白色首屏。
           const stored = JSON.parse(localStorage.getItem("swell-note:ui-preferences:v1") || "{}")
@@ -44,6 +64,7 @@
       .app-bootstrap__progress { width: 180px; height: 3px; overflow: hidden; border-radius: 999px; background: #edf0f5; }
       .app-bootstrap__progress span { display: block; width: 42%; height: 100%; border-radius: inherit; background: #3150e8; animation: app-bootstrap-progress 1.15s ease-in-out infinite; }
       .app-bootstrap p { margin: -6px 0 0; color: #747d8b; font-size: 13px; }
+      .app-bootstrap button { padding: 10px 18px; border: 0; border-radius: 8px; background: #3150e8; color: #fff; font: inherit; cursor: pointer; }
       .app-bootstrap-noscript { margin: 24px; color: #b42318; font-family: sans-serif; text-align: center; }
       .dark .app-bootstrap { background: #151821; color: #f2f4f8; }
       .dark .app-bootstrap__progress { background: #2a3040; }
@@ -62,6 +83,7 @@
         </div>
         <div class="app-bootstrap__progress" aria-hidden="true"><span></span></div>
         <p>正在启动并恢复本地笔记缓存…</p>
+        <button type="button" hidden>重新加载</button>
       </main>
     </div>
     <noscript><p class="app-bootstrap-noscript">Swell Note 需要启用 JavaScript 才能读取笔记。</p></noscript>
