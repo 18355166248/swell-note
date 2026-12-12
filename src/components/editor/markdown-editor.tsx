@@ -7,8 +7,8 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffec
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown"
 import { syntaxTree, foldGutter, unfoldAll, codeFolding } from "@codemirror/language"
 import { languages } from "@codemirror/language-data"
-import { isolateHistory, redo, undo, undoDepth, redoDepth } from "@codemirror/commands"
-import { EditorSelection, Transaction, type EditorState, type Extension, type SelectionRange } from "@codemirror/state"
+import { invertedEffects, isolateHistory, redo, undo, undoDepth, redoDepth } from "@codemirror/commands"
+import { Annotation, type ChangeSet, EditorSelection, StateEffect, Transaction, type EditorState, type Extension, type SelectionRange } from "@codemirror/state"
 import { Direction, EditorView, type DecorationSet, type ViewUpdate, keymap, lineNumbers } from "@codemirror/view"
 
 import { writeClipboardText } from "@/services/clipboard/clipboard-text"
@@ -24,6 +24,7 @@ import { applyLinkTarget, detectFormatState, focusExistingLinkUrl, linkInsertion
 import { createClipboardImageCoverage, htmlToMarkdown, isInlineMarkdownFragment, shouldInsertClipboardImageFiles, type HtmlImagePlaceholder } from "./html-to-markdown"
 import type {
   AttachmentQueueInsertion,
+  AttachmentQueuePlacementOutcome,
   AttachmentQueueSlot,
 } from "@/services/vault/attachment-queue"
 import { buildLivePreviewDecorationsForRanges, markdownLivePreviewBase, markdownLivePreviewPlugin, markdownTableEditing, type EditorLinkTap, type LivePreviewOptions } from "./live-preview"
@@ -407,9 +408,26 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       slashCompletion,
       // 列表 / 引用回车续写、结构行 Tab 缩进、选中文字敲 * ` ~ 即包裹。
       markdownInputEnhancements(),
+      // 撤销、重做都带回同一批次标识。两次粘贴即使文字完全相同，也不能相互认领图片。
+      invertedEffects.of(tr => tr.effects.filter(effect => effect.is(imagePasteToken))),
       wikiLinkCompletion(() => handlers.current.getWikiLinkSuggestions?.() ?? []),
       EditorView.updateListener.of((update) => {
-        if (update.docChanged && insertionMarks.current.size) for (const tr of update.transactions) {
+        // 替换占位时为重建历史暂时退回粘贴前。其他排队中的附件只映射净变化，避免书签折叠。
+        const replacement = update.transactions[1]?.annotation(imageSlotReplacement)
+        const transactions = replacement
+          ? [update.startState.update({ changes: replacement, userEvent: "input.attachment", filter: false })]
+          : update.transactions
+        let replay: PasteToken["replay"]
+        if (update.docChanged) for (const tr of transactions) {
+          for (const effect of tr.effects) {
+            if (!effect.is(imagePasteToken)) continue
+            const token = effect.value
+            token.undone = tr.isUserEvent("undo")
+            if (tr.isUserEvent("redo") && token.replay) {
+              replay = token.replay
+              token.replay = undefined
+            }
+          }
           if (!tr.docChanged) continue
           for (const mark of insertionMarks.current) {
             // 同一个视图会复用给其他笔记。旧笔记的偏移不能套用到新笔记的事务上，
@@ -431,6 +449,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
             if (mark.head !== undefined) mark.head = tr.changes.mapPos(mark.head, caret ? side : -1)
           }
         }
+        // 重做已经结束写入的粘贴时，只把最终结果通知宿主。
+        if (replay?.(update.view)) return
         // 会话快照（撤销历史、选区、滚动）统一由 control 负责，事件外发也在其中判定文档身份。
         control.notifyViewUpdate(update)
         if (update.docChanged) handlers.current.onHistoryChange?.(undoDepth(update.state) > 0, redoDepth(update.state) > 0)
@@ -643,6 +663,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
                 return true
               }
               const range = view.state.selection.main
+              const token: PasteToken = { undone: false }
               const beforePaste = view.state.doc
               const insertFrom = range.from
               let insert = ""
@@ -663,6 +684,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
               }
               view.dispatch({
                 changes: { from: range.from, to: range.to, insert },
+                effects: placeholders.length ? imagePasteToken.of(token) : undefined,
                 // 光标落在插入内容之后（含补的空行），后续输入不会粘进表格/标题行。
                 selection: { anchor: range.from + insert.length },
                 scrollIntoView: true,
@@ -678,7 +700,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
                   const slot = { from: base + placeholder.offset, text: placeholder.text }
                   if (!placeholdersConflict(slots, placeholder.fileIndex, slot)) slots[placeholder.fileIndex] = slot
                 }
-                const paste = { before: beforePaste, after: view.state.doc }
+                const paste = { before: beforePaste, after: view.state.doc, token }
                 pasteHistory.current.set(slots, paste)
                 const accepted = handlers.current.onInsertFiles(imageFiles, undefined, { slots })
                 // 宿主不受理（只读、库不支持写附件）：立刻把占位还原成「无法导入」说明，
@@ -1031,7 +1053,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         slots,
         unplaced: "",
       })
-      const result = outcome()
+      const result: ReturnType<typeof outcome> & Pick<AttachmentQueuePlacementOutcome, "onReplay"> = outcome()
       const unplacedSnippets: string[] = []
       // 交回队列继续等重试的令牌。它们对应的占位标记仍然生效（正文里那句失败说明），
       // dispose 必须放过它们，否则重试就再也找不到这处落点，引用只能追加到笔记末尾。
@@ -1133,6 +1155,16 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
                 slots[index] = null
                 return
               }
+              if (paste?.token.undone) {
+                // 原粘贴已撤销，另一次粘贴留下的同文占位也不能清理。
+                if (placement.markdown) {
+                  result.dropped += 1
+                  result.results[index] = "dropped"
+                }
+                forget(slotMark, token)
+                slots[index] = null
+                return
+              }
               // 上传期间曾撤销再重做时，原占位的映射已经折叠，全文相同才可复用初始坐标。
               const original = input.placeholders?.[index]
               if (original && paste?.after.eq(currentView.state.doc)) {
@@ -1207,14 +1239,25 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
                 insertionMarks.current.add(entry.mark)
               }
             }
-            if (!changes.length && paste && input.placeholders && paste.before.eq(currentView.state.doc)) {
+            if (paste?.token.undone && input.placeholders) {
               const replacements = input.placeholders.flatMap((slot, index) => {
                 const placement = placements[index]
                 if (!slot || !placement) return []
-                const insert = placement.markdown ?? attachmentFailurePlaceholder(slot.text, placement.reason)
+                const insert = placement.markdown ?? (placement.cancelled
+                  ? slot.text.replace(PLACEHOLDER_NOTE, "（图片写入已取消）")
+                  : attachmentFailurePlaceholder(slot.text, placement.reason))
                 return [{ from: slot.from, to: slot.from + slot.text.length, insert }]
               })
-              if (replacements.length) updateUndonePaste(currentView, paste, replacements)
+              if (replacements.length) {
+                let onReplay: (() => void) | undefined
+                result.onReplay = (notify) => { onReplay = notify }
+                paste.token.replay = (view) => {
+                  if (!paste.after.eq(view.state.doc)) return false
+                  replaceImageSlots(view, replacements, paste)
+                  onReplay?.()
+                  return true
+                }
+              }
             }
             settled = true
             result.unplaced = aggregateSnippets(unplacedSnippets)
@@ -2062,7 +2105,10 @@ function placeholdersConflict(
   return slots.some((other) => other !== null && slot.from < other.from + other.text.length && other.from < end)
 }
 
-type ImagePaste = { before: EditorState["doc"]; after: EditorState["doc"] }
+type PasteToken = { undone: boolean; replay?: (view: EditorView) => boolean }
+const imagePasteToken = StateEffect.define<PasteToken>()
+const imageSlotReplacement = Annotation.define<ChangeSet>()
+type ImagePaste = { before: EditorState["doc"]; after: EditorState["doc"]; token: PasteToken }
 type ImageReplacement = { from: number; to: number; insert: string }
 
 function replaceImageSlots(view: EditorView, changes: ImageReplacement[], paste?: ImagePaste) {
@@ -2078,13 +2124,14 @@ function replaceImageSlots(view: EditorView, changes: ImageReplacement[], paste?
   let merged = false
   if (paste.after.eq(state.doc)) {
     undo({ state, dispatch: (back) => {
-      if (!back.newDoc.eq(paste.before)) return
+      if (!back.newDoc.eq(paste.before) || !back.effects.some(effect => effect.is(imagePasteToken) && effect.value === paste.token)) return
       const complete = back.state.update({
         changes: back.changes.invert(state.doc).compose(replacement),
+        annotations: imageSlotReplacement.of(replacement),
         selection,
         userEvent: "input.paste",
       })
-      view.dispatch([back, complete])
+      view.dispatch([back, complete, ...preserveFollowingEdits(state, complete.state, replacement)])
       merged = true
     } })
   }
@@ -2105,19 +2152,30 @@ function replaceImageSlots(view: EditorView, changes: ImageReplacement[], paste?
   return replacement
 }
 
-// 用户已撤销时保持原文不动。只有下一次重做确实会恢复这批占位，才将其换成最终结果。
-function updateUndonePaste(view: EditorView, paste: ImagePaste, changes: ImageReplacement[]) {
-  const { state } = view
-  redo({ state, dispatch: (forward) => {
-    if (!forward.newDoc.eq(paste.after)) return
-    const replacement = forward.state.changes(changes)
-    const complete = state.update({
-      changes: forward.changes.compose(replacement),
-      selection: forward.newSelection.map(replacement),
-      userEvent: "input.paste",
+// 写入期间如果连同后续输入一起撤销，新粘贴事务会清空重做分支。
+// 将后续编辑映射到图片替换后的坐标，再逐笔退回，保持原有重做顺序和当前正文。
+function preserveFollowingEdits(original: EditorState, updated: EditorState, mapping: ChangeSet) {
+  const transactions: Transaction[] = []
+  while (redo({ state: original, dispatch: (next) => {
+    const changes = next.changes.map(mapping)
+    mapping = mapping.map(next.changes, true)
+    original = next.state
+    if (changes.empty && !next.effects.length) return
+    const edit = updated.update({
+      changes, selection: next.newSelection.map(mapping),
+      effects: StateEffect.mapEffects(next.effects, mapping),
+      annotations: isolateHistory.of("full"), filter: false,
     })
-    undo({ state: complete.state, dispatch: (back) => view.dispatch([complete, back]) })
-  } })
+    transactions.push(edit)
+    updated = edit.state
+  } })) { /* 逐笔读取原来的重做分支 */ }
+  for (let i = transactions.length; i > 0; i--) {
+    undo({ state: updated, dispatch: back => {
+      transactions.push(back)
+      updated = back.state
+    } })
+  }
+  return transactions
 }
 
 /**

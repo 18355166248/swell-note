@@ -274,7 +274,7 @@ describe("MarkdownEditor", () => {
       mount(<MarkdownEditor onChange={() => {}} onInsertFiles={onInsertFiles} ref={handle} sessionKey="vault:A" storageKey="vault:A" value="正文" />)
       act(() => { editorView().contentDOM.dispatchEvent(pasteEvent({ files: [image, ...files], html })) })
       const [, , options] = onInsertFiles.mock.calls[0]
-      return { handle, options, view: editorView() }
+      return { handle, onInsertFiles, options, view: editorView() }
     }
 
     it("写入完成后引用原位替换占位，位置仍是原顺序（文字 A → 图 → 文字 B）", () => {
@@ -336,6 +336,49 @@ describe("MarkdownEditor", () => {
       act(() => handle.current!.redo())
       expect(view.state.doc.toString()).toContain("![示意图](a.png)")
       expect(view.state.doc.toString()).not.toContain("图片写入中")
+    })
+
+    it("先撤销再粘相同说明时，第一批的结果不能占用第二批的位置", () => {
+      const html = '<p>说明</p><img src="file:///tmp/a.png" alt="相同">'
+      const { handle, options, view, onInsertFiles } = pasteMixedImage(html, [])
+      const first = handle.current!.captureAttachmentInsertion({ placeholders: options.slots })!
+      act(() => handle.current!.undo())
+      const files = [new File(["b"], "b.png", { type: "image/png" })]
+      act(() => { view.contentDOM.dispatchEvent(pasteEvent({ files, html: html.replace("a.png", "b.png") })) })
+      const second = handle.current!.captureAttachmentInsertion({ placeholders: onInsertFiles.mock.calls[1][2].slots })!
+      const result = first.place([{ markdown: "![甲](a.png)" }])
+      expect(result.dropped).toBe(1)
+      expect(result.leftover).toEqual([])
+      second.place([{ markdown: "![乙](b.png)" }])
+      expect(view.state.doc.toString()).toContain("![乙](b.png)")
+      expect(view.state.doc.toString()).not.toContain("a.png")
+    })
+
+    it("连续粘贴时，后一个文件的插入点仍在整段图文之后", () => {
+      const { handle, options, view } = pasteMixedImage('<p>说明</p><img src="file:///tmp/a.png" alt="图"><p>尾段</p>', [])
+      const first = handle.current!.captureAttachmentInsertion({ placeholders: options.slots })!
+      const second = handle.current!.captureInsertion()!
+      first.place([{ markdown: "![甲](a.png)" }])
+      second.insert("![乙](b.png)")
+      expect(view.state.doc.toString()).toMatch(/说明[\s\S]+a.png[\s\S]+尾段[\s\S]+b.png/)
+    })
+
+    it("先续写再撤销两次，图片完成后仍能逐次重做粘贴和续写", () => {
+      const { handle, options, view } = pasteMixedImage('<p>说明</p><img src="file:///tmp/a.png" alt="图">', [])
+      const insertion = handle.current!.captureAttachmentInsertion({ placeholders: options.slots })!
+      act(() => view.dispatch({ changes: { from: view.state.doc.length, insert: "补充" }, userEvent: "input.type" }))
+      act(() => handle.current!.undo())
+      act(() => handle.current!.undo())
+      insertion.place([{ markdown: "![甲](a.png)" }])
+      act(() => handle.current!.redo())
+      expect(view.state.doc.toString()).toContain("说明")
+      expect(view.state.doc.toString()).not.toContain("图片写入中")
+      act(() => handle.current!.redo())
+      expect(view.state.doc.toString()).toContain("补充")
+      expect(view.state.doc.toString()).toContain("![甲](a.png)")
+      act(() => handle.current!.undo())
+      act(() => handle.current!.undo())
+      expect(view.state.doc.toString()).toBe("正文")
     })
 
     it("写失败时就地把占位换成失败说明并保留 alt，不留一句「写入中」", () => {

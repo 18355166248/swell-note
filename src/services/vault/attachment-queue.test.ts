@@ -668,10 +668,14 @@ describe("附件写入队列", () => {
     const { write } = recordingWriter(() => ({}))
     const queue = createAttachmentQueue({ fallback, write })
 
+    let replay: (() => void) | undefined
     queue.enqueue({ files: [file("undone.png")], target: targetA, insertions: {
       capture: () => ({
         dispose: () => {},
-        place: () => ({ results: ["dropped"], dropped: 1, leftover: [], placed: 0, slots: [null], unplaced: "" }),
+        place: () => ({
+          results: ["dropped"], dropped: 1, leftover: [], placed: 0, slots: [null], unplaced: "",
+          onReplay: notify => { replay = notify },
+        }),
       }),
     } })
     await until(() => queue.getSnapshot()[0].status === "done")
@@ -680,6 +684,9 @@ describe("附件写入队列", () => {
     expect(fallback).not.toHaveBeenCalled()
     expect(batch.insertion).toBe("failed")
     expect(batch.notice).toContain("可点「重新插入引用」")
+    replay!()
+    expect(queue.getSnapshot()[0]).toMatchObject({ insertion: "inserted", pendingReferenceCount: 0 })
+    expect(queue.reinsert(batch.id)).toBe(false)
   })
 
   it("references 只给已写入附件的引用，没写成一个都不给", async () => {

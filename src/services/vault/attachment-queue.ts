@@ -130,6 +130,8 @@ export type AttachmentQueuePlacement = { markdown: string | null; reason?: strin
 export type AttachmentQueuePlacementResult = AttachmentQueuePlacement | null
 
 export type AttachmentQueuePlacementOutcome = {
+  /** 写入完成前撤销的粘贴，由真正重做该批次的编辑器通知队列停止补插。 */
+  onReplay?: (notify: () => void) => void
   /** 与输入逐项对应，补插只能重放 unplaced/dropped，不能靠批次汇总猜测。 */
   results: readonly ("inserted" | "unplaced" | "dropped" | null)[]
   /** 成功原位替换的条数。 */
@@ -516,6 +518,12 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
     })
     // 部分占位被撤销时仍有待恢复引用，不能因为另一些成功就把整批报成全部插入。
     if (references.some((reference) => reference?.pending)) batch.insertion = "failed"
+    outcome.onReplay?.(() => {
+      for (const reference of references) if (reference) reference.pending = false
+      batch.insertion = "inserted"
+      batch.notice = undefined
+      emit()
+    })
     appendNotice(batch, notes.join("；"))
   }
 
