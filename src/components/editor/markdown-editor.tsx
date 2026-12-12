@@ -549,13 +549,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
               handlers.current.onPasteError?.("剪贴板里没有纯文本内容")
               return true
             }
-            const range = view.state.selection.main
-            view.dispatch({
-              changes: { from: range.from, to: range.to, insert: text },
-              selection: { anchor: range.from + text.length },
-              scrollIntoView: true,
-              userEvent: "input.paste",
-            })
+            insertClipboardText(view, text)
             return true
           }
           const onInsertFiles = handlers.current.onInsertFiles
@@ -1482,13 +1476,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           return true
         }
         // 菜单关闭 / 焦点恢复也会产生事务；只核验正文与选区，避免把无关状态更新误判为用户改写。
-        const selection = view.state.selection.main
-        view.dispatch({
-          changes: { from: selection.from, to: selection.to, insert: text },
-          selection: { anchor: selection.from + text.length },
-          scrollIntoView: true,
-          userEvent: "input.paste",
-        })
+        insertClipboardText(view, text)
         view.focus()
         return true
       },
@@ -1693,14 +1681,25 @@ function pasteFiles(files: File[], onInsertFiles?: (files: File[]) => boolean | 
   return false
 }
 
+function insertClipboardText(view: EditorView, text: string) {
+  const { from, to } = view.state.selection.main
+  // CodeMirror 把 CRLF 当作一个换行，光标必须按转换后的文档长度定位。
+  const insert = view.state.toText(text)
+  view.dispatch({
+    changes: { from, to, insert },
+    selection: { anchor: from + insert.length },
+    scrollIntoView: true,
+    userEvent: "input.paste",
+  })
+}
+
 async function pasteClipboardAtSnapshot(view: EditorView, onInsertFiles: (files: File[]) => boolean | void, onError?: (message: string) => void, isCurrent: () => boolean = () => true) {
   const state = view.state
   try {
     const content = await readClipboardContent()
     if (!isCurrent() || !view.dom.isConnected || view.state.doc !== state.doc || !view.state.selection.eq(state.selection) || view.state.readOnly) return false
     if (content.text) {
-      const range = state.selection.main
-      view.dispatch({ changes: { from: range.from, to: range.to, insert: content.text }, selection: { anchor: range.from + content.text.length }, scrollIntoView: true, userEvent: "input.paste" })
+      insertClipboardText(view, content.text)
       return true
     }
     if (content.files.length > 0) {
@@ -1734,13 +1733,7 @@ async function pastePlainTextAtSnapshot(
       onError?.("剪贴板里没有纯文本内容")
       return false
     }
-    const range = state.selection.main
-    view.dispatch({
-      changes: { from: range.from, to: range.to, insert: content.text },
-      selection: { anchor: range.from + content.text.length },
-      scrollIntoView: true,
-      userEvent: "input.paste",
-    })
+    insertClipboardText(view, content.text)
     return true
   } catch (error) {
     if (isCurrent()) onError?.(error instanceof Error ? error.message : "读取剪贴板失败")
