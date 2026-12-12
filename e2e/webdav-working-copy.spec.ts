@@ -145,3 +145,13 @@ test("新建图文笔记首次上传前移入回收站，恢复后仍能读到�
   await page.getByRole("button", { name: /备份 ZIP/ }).click()
   expect((await downloaded).suggestedFilename()).toMatch(/zip$/)
 })
+
+test("已有笔记修改后删除再恢复，手动同步应上传最新正文", async ({ page }) => {
+  const server = await connect(page)
+  await edit(page, "甲")
+  await moveToTrash(page, "甲")
+  await restore(page, "甲")
+  await expect(editor(page)).toContainText("原文甲追加甲")
+  await page.getByRole("button", { name: "同步当前笔记库" }).click()
+  await expect.poll(() => server.readFile("/Swell/甲.md"), { message: "远端正文应包含恢复前的编辑" }).toBe("原文甲追加甲")
+})

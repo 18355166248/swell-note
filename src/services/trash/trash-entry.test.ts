@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 
-import { buildLocalTrashPath, isTrashEntryExpired, type TrashEntry } from "./trash-entry"
+import { buildLocalTrashPath, isTrashEntryExpired, restoreWebDavNote, type TrashEntry } from "./trash-entry"
 
 const entry = { deletedAt: 1_000, id: "trash-1" } as TrashEntry
 
@@ -14,5 +14,28 @@ describe("trash entry", () => {
     expect(isTrashEntryExpired(entry, 7, eightDaysLater)).toBe(true)
     expect(isTrashEntryExpired(entry, 30, eightDaysLater)).toBe(false)
     expect(isTrashEntryExpired(entry, "forever", eightDaysLater)).toBe(false)
+  })
+})
+
+describe("恢复 WebDAV 工作副本", () => {
+  const original = {
+    id: "webdav:/a.md", remotePath: "/a.md", title: "a", content: "正文", preview: "", updatedAt: "",
+    starred: false, revision: "v1", syncStatus: "synced",
+  } as const
+  const deleted = { ...original, previousRemotePath: "/a.md", pendingOperation: "delete", syncStatus: "modified" } as const
+
+  it("只撤销删除，保留修改、冲突和待移动状态", () => {
+    expect(restoreWebDavNote(original, deleted)).toMatchObject({ syncStatus: "synced", previousRemotePath: undefined })
+    expect(restoreWebDavNote({ ...original, syncStatus: "modified" }, deleted)).toMatchObject({
+      syncStatus: "modified", revision: "v1", pendingOperation: undefined,
+    })
+    expect(restoreWebDavNote(original, { ...deleted, syncStatus: "conflict" }).syncStatus).toBe("conflict")
+    expect(restoreWebDavNote({ ...original, syncStatus: "conflict" }, deleted).syncStatus).toBe("conflict")
+    expect(restoreWebDavNote({ ...original, pendingOperation: "move" }, { ...deleted, previousRemotePath: "/old.md" }))
+      .toMatchObject({ syncStatus: "modified", pendingOperation: "move", previousRemotePath: "/old.md" })
+  })
+
+  it("远端删除完成后改为重新创建", () => {
+    expect(restoreWebDavNote(original)).toMatchObject({ pendingOperation: "create", syncStatus: "modified", revision: undefined })
   })
 })

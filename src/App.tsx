@@ -182,6 +182,7 @@ import {
   buildLocalTrashPath,
   createTrashId,
   isTrashEntryExpired,
+  restoreWebDavNote,
   type TrashEntry,
   type TrashRetentionDays,
 } from "@/services/trash/trash-entry"
@@ -2236,6 +2237,7 @@ function App() {
         contentLoaded,
         contentCached: preserveWorkingCopy || Boolean(loadedDocument) || reuseCachedContent || cachedContentMatchesRemote,
         pendingOperation: workingCopy?.pendingOperation,
+        operationBeforeDelete: workingCopy?.operationBeforeDelete,
         writeContentAfterMove: workingCopy?.writeContentAfterMove,
         previousRemotePath: workingCopy?.previousRemotePath,
         syncError: preserveWorkingCopy ? workingCopy!.syncError : undefined,
@@ -4413,6 +4415,7 @@ function App() {
     setIsManagingNote(true)
     setVaultError(null)
     const restoredEntryIds = new Set<string>()
+    const workingNotes = [...notesRef.current]
     let restoredNoteCount = 0
 
     for (const entry of entries) {
@@ -4445,43 +4448,23 @@ function App() {
             setVaultDirectories(directories.map(deriveDirectoryPath))
           }
         } else {
-          // 同步前仍保留墓碑时直接撤销；远端已经删除时则以原正文建立“待创建”工作副本。
-          setNotes((current) => {
-            const next = [...current]
-            for (const snapshot of entry.notes) {
-              const existingIndex = next.findIndex((note) => note.id === snapshot.id && note.pendingOperation === "delete")
-              if (existingIndex >= 0) {
-                const existing = next[existingIndex]
-                next[existingIndex] = {
-                  ...existing,
-                  operationBeforeDelete: undefined,
-                  pendingOperation: existing.operationBeforeDelete,
-                  syncError: undefined,
-                  syncStatus: existing.operationBeforeDelete ? "modified" : "synced",
-                  updatedAt: "刚刚恢复",
-                }
-                continue
-              }
-              const remotePath = snapshot.remotePath ?? entry.originalPath
-              next.unshift({
-                ...snapshot,
-                id: `webdav:${remotePath}`,
-                operationBeforeDelete: undefined,
-                pendingOperation: "create",
-                previousRemotePath: undefined,
-                readOnly: false,
-                remotePath,
-                revision: undefined,
-                syncError: undefined,
-                syncStatus: "modified",
-                updatedAt: "已从回收站恢复 · 待同步",
-              })
-            }
-            return next
+          const restored = entry.notes.map((snapshot) => {
+            const path = snapshot.remotePath ?? entry.originalPath
+            const existing = workingNotes.find((note) => note.id === snapshot.id)
+            if ((existing && existing.pendingOperation !== "delete") || workingNotes.some((note) =>
+              note !== existing && note.remotePath && normalizeVaultPathIdentity(note.remotePath) === normalizeVaultPathIdentity(path),
+            )) throw new Error(`目标目录已存在同名笔记：${path}`)
+            return restoreWebDavNote(snapshot, existing, path)
           })
+          for (const note of restored) {
+            const index = workingNotes.findIndex((candidate) => candidate.id === note.id)
+            if (index < 0) workingNotes.unshift(note)
+            else workingNotes[index] = note
+          }
+          setNotes([...workingNotes])
           setSaveStates((current) => ({
             ...current,
-            ...Object.fromEntries(entry.notes.map((note) => [note.id, { status: "pending" as const }])),
+            ...Object.fromEntries(restored.map((note) => [note.id, getNoteSaveState(note)])),
           }))
         }
         restoredNoteCount += entry.notes.length
@@ -4540,23 +4523,16 @@ function App() {
       return
     }
     const note = notes.find((candidate) => candidate.id === noteId && candidate.pendingOperation === "delete")
-    if (!note) return
-    setNotes((current) => current.map((candidate) => candidate.id === noteId
-      ? {
-          ...candidate,
-          operationBeforeDelete: undefined,
-          pendingOperation: candidate.operationBeforeDelete,
-          syncError: undefined,
-          syncStatus: candidate.operationBeforeDelete ? "modified" : "synced",
-          updatedAt: "刚刚恢复",
-        }
-      : candidate))
+    const snapshot = entry.notes.find((candidate) => candidate.id === noteId)
+    if (!note || !snapshot) return
+    const restored = restoreWebDavNote(snapshot, note)
+    setNotes((current) => current.map((candidate) => candidate.id === noteId ? restored : candidate))
     setTrashEntries((current) => current.map((candidate) => candidate.id === entry.id
       ? { ...candidate, notes: candidate.notes.filter((item) => item.id !== noteId) }
       : candidate))
     setSaveStates((current) => ({
       ...current,
-      [noteId]: note.operationBeforeDelete ? { status: "pending" } : { status: "saved" },
+      [noteId]: getNoteSaveState(restored),
     }))
     setVaultNoteCount((count) => count + 1)
   }
