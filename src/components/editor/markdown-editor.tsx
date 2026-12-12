@@ -354,18 +354,30 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       EditorView.scrollHandler.of((view, range, options) => {
         const viewport = view.dom.closest<HTMLElement>('[data-slot="scroll-area-viewport"]')
         if (!viewport) return false
-        // 正文使用外层 ScrollArea，默认 CodeMirror 滚动无法定位屏外命中。
-        const { top, bottom } = cursorRectAt(view, range)
-        const visible = viewport.getBoundingClientRect()
-        // 手机上键盘之上有格式栏/选区条压底，固定边距会把文末行留在条子后面。
-        const bottomMargin = settings.platform === "mobile" ? 24 + bottomOverlayHeight(view.dom) : 24
-        let delta = 0
-        if (options.y === "start") delta = top - visible.top - options.yMargin
-        else if (options.y === "end") delta = bottom - visible.bottom + options.yMargin
-        else if (options.y === "center") delta = (top + bottom - visible.top - visible.bottom) / 2
-        else if (top < visible.top + 24) delta = top - visible.top - 24
-        else if (bottom > visible.bottom - bottomMargin) delta = bottom - visible.bottom + bottomMargin
-        if (delta) viewport.scrollTop += delta
+        // scrollHandler 发生在 CodeMirror 更新布局期间。等测量阶段再读取坐标，
+        // 写入阶段只滚动外层视口，同一轮只处理最后一个定位请求。
+        const doc = view.state.doc
+        view.requestMeasure({
+          key: viewport,
+          read() {
+            if (view.state.doc !== doc || !viewport.isConnected) return 0
+            // 正文使用外层 ScrollArea，默认 CodeMirror 滚动无法定位屏外命中。
+            const { top, bottom } = cursorRectAt(view, range)
+            const visible = viewport.getBoundingClientRect()
+            // 手机上键盘之上有格式栏/选区条压底，固定边距会把文末行留在条子后面。
+            const bottomMargin = settings.platform === "mobile" ? 24 + bottomOverlayHeight(view.dom) : 24
+            let delta = 0
+            if (options.y === "start") delta = top - visible.top - options.yMargin
+            else if (options.y === "end") delta = bottom - visible.bottom + options.yMargin
+            else if (options.y === "center") delta = (top + bottom - visible.top - visible.bottom) / 2
+            else if (top < visible.top + 24) delta = top - visible.top - 24
+            else if (bottom > visible.bottom - bottomMargin) delta = bottom - visible.bottom + bottomMargin
+            return delta
+          },
+          write(delta) {
+            if (delta) viewport.scrollTop += delta
+          },
+        })
         return true
       }),
     ], [])

@@ -28,6 +28,12 @@ test("拼音候选确认前后，快速续写、撤销和重做各自独立", as
 })
 
 test("超长单段跳至文末并连续输入，光标留在实际可视行", async ({ page, isMobile }) => {
+  const layoutErrors: string[] = []
+  page.on("console", message => {
+    if (message.type() === "error" && /scroll handler:|Reading the editor layout/.test(message.text())) {
+      layoutErrors.push(message.text())
+    }
+  })
   const content = "单段内容自动折行。".repeat(380)
   await seedCapabilityNote(page, content)
   const editor = page.locator(".note-editor:visible .cm-content")
@@ -57,4 +63,5 @@ test("超长单段跳至文末并连续输入，光标留在实际可视行", as
   await page.keyboard.insertText("续写")
   await expect.poll(visibleCaret).toBe(true)
   await expect.poll(() => capabilityContent(page)).toBe(content + "末尾续写")
+  expect(layoutErrors).toEqual([])
 })
