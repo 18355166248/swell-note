@@ -139,7 +139,11 @@ type AttachmentScope = Pick<VaultCacheSnapshot, "notes" | "trash">
 
 // 移入回收站不能销毁唯一的本地二进制，也不能把已删除的草稿附件提前上传。
 // 按删除时间区分后来复用同一路径的新稿。仅有待处理附件命中回收站时才检查共享引用。
-async function splitTrashAttachments(cacheId: string, entries: VaultAttachmentCacheEntry[], scope: AttachmentScope) {
+async function splitTrashAttachments(
+  entries: VaultAttachmentCacheEntry[],
+  scope: AttachmentScope,
+  loadDocuments: () => Promise<VaultNoteDocument[]>,
+) {
   const deletedAt = new Map<string, number>()
   for (const item of scope.trash ?? []) {
     if (item.source !== "webdav") continue
@@ -148,11 +152,12 @@ async function splitTrashAttachments(cacheId: string, entries: VaultAttachmentCa
   const archived = new Set(entries.filter((entry) =>
     entry.status !== "synced" && entry.createdAt <= (deletedAt.get(entry.noteId) ?? -1),
   ))
-  if (!archived.size) return { active: entries, archived: [] }
+  const reassigned: VaultAttachmentCacheEntry[] = []
+  if (!archived.size) return { active: entries, archived: [], reassigned }
 
   const live = scope.notes.filter((note) => note.pendingOperation !== "delete")
   const documents = live.some((note) => !note.contentLoaded)
-    ? new Map((await listCachedNoteDocuments(cacheId)).map((doc) => [doc.noteId, doc.content]))
+    ? new Map((await loadDocuments()).map((doc) => [doc.noteId, doc.content]))
     : new Map<string, string>()
   const owners = new Map<string, string>()
   for (const note of live) {
@@ -170,11 +175,13 @@ async function splitTrashAttachments(cacheId: string, entries: VaultAttachmentCa
       const owner = owners.get(entry.path)
       if (owner) {
         archived.delete(entry)
-        active.push({ ...entry, noteId: owner })
+        const shared = { ...entry, noteId: owner }
+        active.push(shared)
+        if (owner !== entry.noteId) reassigned.push(shared)
       }
     }
   }
-  return { active, archived: [...archived] }
+  return { active, archived: [...archived], reassigned }
 }
 
 export async function listWorkingCopyAttachments(cacheId: string, scope?: AttachmentScope) {
@@ -189,7 +196,8 @@ export async function listWorkingCopyAttachments(cacheId: string, scope?: Attach
       )
     } finally { database.close() }
   }
-  return scope?.trash?.length ? (await splitTrashAttachments(cacheId, entries, scope)).active : entries
+  if (!scope?.trash?.length) return entries
+  return (await splitTrashAttachments(entries, scope, () => listCachedNoteDocuments(cacheId))).active
 }
 
 export async function listPendingVaultAttachments(cacheId: string, scope?: AttachmentScope) {
@@ -199,11 +207,22 @@ export async function listPendingVaultAttachments(cacheId: string, scope?: Attac
 export async function purgeTrashAttachments(cacheId: string, scope: AttachmentScope, purged: ReadonlySet<string>) {
   const trash = scope.trash ?? []
   const retained = trash.filter((item) => !purged.has(item.id)).flatMap((item) => item.notes)
-  const { archived } = await splitTrashAttachments(cacheId, await listVaultAttachments(cacheId), {
-    notes: [...scope.notes, ...retained],
-    trash: trash.filter((item) => purged.has(item.id)),
-  })
-  await deleteVaultAttachments(archived.map((entry) => entry.key))
+  // 原归属被永久删除时，同一事务内把共享图片移交给保留项。仍在使用的笔记优先于回收站。
+  const database = await openDatabase()
+  try {
+    const transaction = database.transaction([ATTACHMENT_STORE, DOCUMENT_STORE], "readwrite")
+    const store = transaction.objectStore(ATTACHMENT_STORE)
+    const entries = await requestResult<VaultAttachmentCacheEntry[]>(store.index("cacheId").getAll(cacheId))
+    const { archived, reassigned } = await splitTrashAttachments(entries, {
+      notes: [...retained, ...scope.notes],
+      trash: trash.filter((item) => purged.has(item.id)),
+    }, () => requestResult<VaultNoteDocument[]>(transaction.objectStore(DOCUMENT_STORE).index("cacheId").getAll(cacheId)))
+    for (const entry of archived) store.delete(entry.key)
+    for (const entry of reassigned) store.put(entry)
+    await transactionDone(transaction)
+  } finally {
+    database.close()
+  }
 }
 
 export async function listVaultAttachments(cacheId: string) {

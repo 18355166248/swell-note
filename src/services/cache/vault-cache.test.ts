@@ -507,7 +507,22 @@ describe("vault cache", () => {
     expect(await listPendingVaultAttachments("cache", { notes: [note, ...notes], trash: [] })).toHaveLength(2)
     await purgeTrashAttachments("cache", { notes, trash }, new Set(["trash"]))
     expect(await loadVaultAttachment("cache", image.path)).toBeNull()
-    expect(await loadVaultAttachment("cache", shared.path)).not.toBeNull()
+    expect(await loadVaultAttachment("cache", shared.path)).toMatchObject({ noteId: "active" })
+  })
+
+  it("分次清理共享图片的两份草稿，最后一份永久删除前留在回收站且不上传", async () => {
+    const note = { id: "a", title: "甲", contentLoaded: true, content: "![图](a.png)", remotePath: "/a.md", updatedAt: "", preview: "", starred: false }
+    const image = await queueVaultAttachment({ cacheId: "shared-trash", noteId: note.id, path: "/a.png", data: new ArrayBuffer(5) })
+    const trash = ["a", "b"].map(id => ({
+      id, kind: "note" as const, notes: [{ ...note, id, remotePath: `/${id}.md` }],
+      source: "webdav" as const, deletedAt: Date.now(), originalPath: `/${id}.md`,
+    }))
+    await purgeTrashAttachments(image.cacheId, { notes: [], trash }, new Set(["a"]))
+    const remaining = { notes: [], trash: trash.slice(1) }
+    expect(await listPendingVaultAttachments(image.cacheId, remaining)).toEqual([])
+    expect(await loadVaultAttachment(image.cacheId, image.path)).toMatchObject({ noteId: "b" })
+    await purgeTrashAttachments(image.cacheId, remaining, new Set(["b"]))
+    expect(await loadVaultAttachment(image.cacheId, image.path)).toBeNull()
   })
 
   it("持久化附件队列、同步状态并随 Vault 缓存删除", async () => {
