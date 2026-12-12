@@ -14,6 +14,7 @@ describe("countWords", () => {
   it("mixes CJK and latin", () => {
     // 在 里 写 = 3 个字，React / hook = 2 个词
     expect(countWords("在 React 里写 hook")).toBe(5)
+    expect(countWords("foo-bar中it'sあ한")).toBe(5)
   })
 
   it("is zero for whitespace and punctuation only", () => {
@@ -32,5 +33,6 @@ describe("estimateReadingMinutes", () => {
 
   it("scales at roughly 300 words per minute", () => {
     expect(estimateReadingMinutes("字".repeat(900))).toBe(3)
+    expect(estimateReadingMinutes(900)).toBe(3)
   })
 })

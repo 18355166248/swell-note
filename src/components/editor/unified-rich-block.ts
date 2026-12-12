@@ -95,30 +95,31 @@ function overlaps(blocks: readonly SourceRange[], from: number, to: number) {
 
 function collectMathBlocks(state: EditorState, frontmatter: SourceRange | null): UnifiedRichBlock[] {
   const blocks: UnifiedRichBlock[] = []
-  for (let number = 1; number <= state.doc.lines; number += 1) {
-    const line = state.doc.line(number)
-    if (frontmatter && line.from < frontmatter.to || isInsideParsedCode(state, line.from)) continue
-    const oneLine = line.text.match(singleLineMathBlock)
-    if (oneLine) {
-      blocks.push({ expression: oneLine[1], from: line.from, kind: "math", source: line.text, to: line.to })
-      continue
-    }
-    if (!exactMathFence.test(line.text)) continue
-    for (let closingNumber = number + 1; closingNumber <= state.doc.lines; closingNumber += 1) {
-      const closing = state.doc.line(closingNumber)
-      if (!exactMathFence.test(closing.text)) continue
-      const expressionFrom = Math.min(line.to + 1, state.doc.length)
-      const expressionTo = Math.max(expressionFrom, closing.from - 1)
+  // 按顺序读行，只为可能的 $$ 边界定位语法节点。长文每次后台解析推进都要走这里。
+  let number = 0
+  let opening: { from: number; to: number } | undefined
+  for (const text of state.doc.iterLines()) {
+    number++
+    if (!text.includes("$$")) continue
+    if (opening) {
+      if (!exactMathFence.test(text)) continue
+      const closing = state.doc.line(number)
       blocks.push({
-        expression: state.sliceDoc(expressionFrom, expressionTo),
-        from: line.from,
+        expression: state.sliceDoc(opening.to + 1, Math.max(opening.to + 1, closing.from - 1)),
+        from: opening.from,
         kind: "math",
-        source: state.sliceDoc(line.from, closing.to),
+        source: state.sliceDoc(opening.from, closing.to),
         to: closing.to,
       })
-      number = closingNumber
-      break
+      opening = undefined
+      continue
     }
+    const oneLine = text.match(singleLineMathBlock)
+    if (!oneLine && !exactMathFence.test(text)) continue
+    const line = state.doc.line(number)
+    if (frontmatter && line.from < frontmatter.to || isInsideParsedCode(state, line.from)) continue
+    if (oneLine) blocks.push({ expression: oneLine[1], from: line.from, kind: "math", source: text, to: line.to })
+    else opening = line
   }
   return blocks
 }

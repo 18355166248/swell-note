@@ -114,10 +114,13 @@ function isWikiNoteTarget(target: string) {
 
 function collectWikiEmbedBlocks(state: EditorState): WikiEmbedCompatibilityBlock[] {
   const blocks: WikiEmbedCompatibilityBlock[] = []
-  for (let number = 1; number <= state.doc.lines; number += 1) {
+  let number = 0
+  for (const text of state.doc.iterLines()) {
+    number++
+    const match = text.match(standaloneWikiEmbedPattern)
+    if (!match) continue
     const line = state.doc.line(number)
-    const match = line.text.match(standaloneWikiEmbedPattern)
-    if (!match || isInsideCode(state, line.from)) continue
+    if (isInsideCode(state, line.from)) continue
     // 别名只控制显示文字；解析和跳转始终使用竖线前的真实目标。
     const target = match[1].split("|", 1)[0].trim()
     if (!target || !isWikiNoteTarget(target)) continue

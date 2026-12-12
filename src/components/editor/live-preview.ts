@@ -240,6 +240,8 @@ export class MarkdownTextWidget extends WidgetType {
   ignoreEvent() { return true }
 }
 
+const pendingImageReads = new WeakMap<HTMLElement, IntersectionObserver>()
+
 // 编辑态原本把 ![alt](src) 原样摊成源码，图多的笔记等于在看源文件。
 // 光标不在这一行时换成真实图片，光标一进来立刻还原成可编辑的原文，源文件始终不变。
 export class MarkdownImageWidget extends WidgetType {
@@ -396,7 +398,8 @@ export class MarkdownImageWidget extends WidgetType {
       syncImageTools()
     }
     // 资源身份优先作为缓存作用域；旧调用方仍可沿用 tableStorageKey，不同库的同名路径不会串。
-    appendMarkdownImage(host, this.alt, this.source, this.options, undefined, this.options.assetScope ?? this.options.tableStorageKey ?? "editor", updateImageState)
+    const observer = appendMarkdownImage(host, this.alt, this.source, this.options, undefined, this.options.assetScope ?? this.options.tableStorageKey ?? "editor", updateImageState, true)
+    if (observer) pendingImageReads.set(host, observer)
     const immediateImage = host.querySelector("img")
     if (immediateImage) {
       immediateImage.tabIndex = 0
@@ -405,6 +408,11 @@ export class MarkdownImageWidget extends WidgetType {
     }
     if (tools) host.append(tools)
     return host
+  }
+
+  destroy(host: HTMLElement) {
+    pendingImageReads.get(host)?.disconnect()
+    pendingImageReads.delete(host)
   }
 
   // 图片、工具栏和键盘入口都由 widget 自己处理，避免 CodeMirror 同时改动选区。
@@ -1352,6 +1360,11 @@ const markdownLivePreviewPlugin = ViewPlugin.fromClass(
       // 表格编辑关闭时不注册该字段，装饰也无处安放——直接不产出。
       if (view.state.field(tableDecorationsField, false) === undefined) return
       const current = collectTableBlocks(view.state)
+      // 空文档与普通长文没有块替换，跳过空 effect 及定时器内的第二次全树扫描。
+      if (!current.length && !view.state.field(tableDecorationsField).size) {
+        this.tableBlocksKey = ""
+        return
+      }
       if (tableBlocksKey(current, view.state.readOnly, view.state.facet(livePreviewOptions).tableStorageKey) === this.tableBlocksKey && !tableDecorationsDrifted(view.state, current)) return
       const sync = () => {
         if (this.destroyed) return
@@ -1371,6 +1384,10 @@ const markdownLivePreviewPlugin = ViewPlugin.fromClass(
     // 避免旧笔记异步任务把过期位置派发到已经切换的新源码。
     syncRichBlockDecorations(view: EditorView) {
       const current = collectUnifiedBlocks(view.state)
+      if (!current.length && !view.state.field(richBlockDecorationsField).size) {
+        this.richBlocksKey = ""
+        return
+      }
       if (richBlocksKey(current, view.state.readOnly, view.state.facet(livePreviewOptions).assetScope) === this.richBlocksKey && !richBlockDecorationsDrifted(view.state, current)) return
       window.setTimeout(() => {
         if (this.destroyed || !view.dom.isConnected) return

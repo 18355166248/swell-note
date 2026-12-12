@@ -1954,7 +1954,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
   const assetScope = `${activeCacheId ?? "session"}:${noteRenderIdentity}`
   // 同步上传使用固定快照；期间的新输入由 App 记录到来源库工作副本。
   const isCanvas = note.format === "canvas"
-  const isExcalidraw = isExcalidrawMarkdown(note.content)
+  const isExcalidraw = useMemo(() => isExcalidrawMarkdown(note.content), [note.content])
   const isSpecialPreview = isCanvas || isExcalidraw
   const webDavNote = note.source === "webdav"
   const fileReadOnly = isCanvas || (note.readOnly ?? webDavNote) || (syncing && webDavNote && !allowSyncEditing)
@@ -2073,7 +2073,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
     if (isSpecialPreview) return null
     const words = countWords(note.content)
     if (words === 0) return null
-    return `${words} 字 · 约 ${estimateReadingMinutes(note.content)} 分钟`
+    return `${words} 字 · 约 ${estimateReadingMinutes(words)} 分钟`
   }, [isSpecialPreview, note.content])
   // 大纲扫描推迟到输入停顿后，固定侧栏也不能让长文每次按键都重新扫描全文。
   const outlineSource = useSettledContent(note.id, note.content)
@@ -2551,7 +2551,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
                   重新加载源文件
                 </DropdownMenuItem>
               ) : null}
-              {note.remotePath && isExcalidrawMarkdown(note.content) ? (
+              {note.remotePath && isExcalidraw ? (
                 <DropdownMenuItem onClick={onOpenSourceFile}>打开 / 下载 Excalidraw 原始文件</DropdownMenuItem>
               ) : null}
               <DropdownMenuItem onClick={onExportNote}>导出笔记与附件包</DropdownMenuItem>
