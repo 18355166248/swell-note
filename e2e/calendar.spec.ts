@@ -117,10 +117,12 @@ test("桌面空白格点击、跨日拖选和周时间选择进入新建表单",
   await expect(page.locator(".swell-calendar-month-event").filter({ hasText: "拖选创建的安排" }).first()).toBeVisible()
   for (const view of ["周", "日"]) {
   await page.getByRole("button", { name: view, exact: true }).click()
+  // 周和日复用网格类名，等目标视图挂载后再获取坐标，避免取到即将卸载的旧网格。
+  if (view === "日") await expect(page.locator(".swell-calendar-day-view")).toBeVisible()
   const grid = page.locator(".swell-calendar-time-columns")
   await expect(grid).toBeVisible()
   const box = await grid.boundingBox()
-  if (!box) throw new Error("周网格不可见")
+  if (!box) throw new Error(`${view}网格不可见`)
   await page.mouse.click(box.x + box.width * 0.5, box.y + 140)
   await expect(page.getByRole("dialog")).toBeVisible()
   const clickStart = await page.getByLabel("开始时间", { exact: true }).inputValue()
