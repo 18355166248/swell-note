@@ -105,6 +105,7 @@ import {
 import {
   extractWikiLinks,
   extractFrontmatter,
+  findBacklinks,
   indexVaultFiles,
   normalizeNoteTarget,
 } from "@/services/search/note-index"
@@ -896,15 +897,7 @@ function App() {
     () => resolveQuickTaskTarget(activeNote, availableNotes),
     [activeNote, availableNotes],
   )
-  const activeTarget = activeNote ? normalizeNoteTarget(activeNote.title) : ""
-  const backlinks = useMemo(
-    () => activeTarget
-      ? availableNotes.filter((note) =>
-          note.id !== activeNoteId && note.outgoingLinks?.includes(activeTarget),
-        )
-      : [],
-    [activeNoteId, activeTarget, availableNotes],
-  )
+  const backlinks = useMemo(() => findBacklinks(availableNotes, activeNote), [activeNote, availableNotes])
   const connected = vaultSession !== null && vaultNoteCount > 0
   const starredNoteCount = useMemo(
     () => availableNotes.filter((note) => note.starred).length,

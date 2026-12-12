@@ -1,3 +1,4 @@
+import { extractWikiLinks } from "@/services/search/note-index"
 import { extractAttachmentSources } from "@/services/vault/attachment-maintenance"
 import { resolveVaultAssetPath } from "@/services/vault/vault-path"
 import type { Note } from "@/types/note"
@@ -65,7 +66,7 @@ export type VaultNoteDocument = {
   frontmatter?: Record<string, string | string[]>
   key: string
   noteId: string
-  outgoingLinks?: string[]
+  outgoingLinks?: Note["outgoingLinks"]
   path?: string
   tags?: string[]
   title: string
@@ -722,7 +723,12 @@ export async function loadVaultCache(id: string, options: LoadVaultCacheOptions 
         && (note.syncStatus === "modified" || note.syncStatus === "conflict" || Boolean(note.pendingOperation))
       return document && (hydrateAll || note.id === snapshot.activeNoteId || unsynced)
         ? hydrateNoteFromCachedDocument(note, document)
-        : { ...note, contentCached: Boolean(document), contentLoaded: false }
+        : {
+            ...note,
+            contentCached: Boolean(document),
+            contentLoaded: false,
+            outgoingLinks: document ? cachedOutgoingLinks(document, note.outgoingLinks) : note.outgoingLinks,
+          }
     }),
   }
 }
@@ -753,7 +759,7 @@ export async function loadCachedNoteDocument(cacheId: string, noteId: string) {
     database.transaction(DOCUMENT_STORE, "readonly").objectStore(DOCUMENT_STORE).get(documentKey(cacheId, noteId)),
   )
   database.close()
-  return document ?? null
+  return document ? { ...document, outgoingLinks: cachedOutgoingLinks(document) } : null
 }
 
 export async function listCachedNoteDocuments(cacheId: string) {
@@ -932,6 +938,14 @@ function toMetadataNote(note: Note, contentCached: boolean): Note {
   }
 }
 
+// 旧缓存只存标题。利用已经读出的正文补建路径索引，不额外加载笔记，也不改变按需加载状态。
+function cachedOutgoingLinks(document: VaultNoteDocument, fallback?: Note["outgoingLinks"]) {
+  const links = document.outgoingLinks ?? fallback
+  return document.content.includes("](") && !links?.some((link) => typeof link !== "string")
+    ? extractWikiLinks(document.content)
+    : links
+}
+
 export function hydrateNoteFromCachedDocument(note: Note, document: VaultNoteDocument): Note {
   return {
     ...note,
@@ -940,7 +954,7 @@ export function hydrateNoteFromCachedDocument(note: Note, document: VaultNoteDoc
     contentCached: true,
     contentLoaded: true,
     frontmatter: document.frontmatter ?? note.frontmatter,
-    outgoingLinks: document.outgoingLinks ?? note.outgoingLinks,
+    outgoingLinks: cachedOutgoingLinks(document, note.outgoingLinks),
     searchText: `${document.content} ${(document.tags ?? []).join(" ")}`.toLocaleLowerCase(),
     tags: document.tags ?? note.tags,
   }

@@ -260,6 +260,20 @@ describe("vault cache", () => {
     })
   })
 
+  it("从旧版缓存还原链接路径，不要求先打开来源笔记", async () => {
+    const source = {
+      content: "[打开](A/日报.md)", contentLoaded: true, id: "index", remotePath: "/库/索引.md",
+      outgoingLinks: ["日报"], title: "索引", preview: "", starred: false, updatedAt: "",
+    }
+    await saveVaultCache({ activeNoteId: "", id: "links", label: "旧库", notes: [source], savedAt: 1, sourceKind: "webdav" })
+    const links = [{ href: "A/日报.md" }]
+    expect((await loadVaultCache("links", { hydrate: "active" }))?.notes[0]).toMatchObject({
+      content: "", contentLoaded: false, outgoingLinks: links,
+    })
+    expect((await loadVaultCache("links"))?.notes[0].outgoingLinks).toEqual(links)
+    expect((await loadCachedNoteDocument("links", "index"))?.outgoingLinks).toEqual(links)
+  })
+
   it("按需恢复当前正文，其他正文保留为可离线读取状态", async () => {
     await saveVaultCache({
       activeNoteId: "active",

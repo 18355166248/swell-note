@@ -101,7 +101,7 @@ import {
   type VaultFolder,
 } from "@/services/search/vault-folders"
 import { buildNotePreview } from "@/services/markdown/note-preview"
-import { normalizeNoteTarget } from "@/services/search/note-index"
+import { findBacklinks } from "@/services/search/note-index"
 import { openExternalUrl } from "@/services/open-external-url"
 import { HighlightedText, useSearchMatch } from "@/components/workspace/note-search-match"
 import { countWords, estimateReadingMinutes } from "@/services/markdown/note-stats"
@@ -3343,10 +3343,7 @@ function MobileRouteEntryPage({ active, backLabel, canGoBack, entry, navigationO
       : viewed
     return sortNotes(searched, noteSort)
   }, [boundProps.notes, descriptor.screen, entryNativeSearchPaths, includeNestedFolderNotes, libraryView, liveProps.allNotes, normalizedEntryQuery, noteSort, selectedFolder, selectedTag])
-  const noteTarget = routeNote ? normalizeNoteTarget(routeNote.title) : ""
-  const backlinks = routeNote && noteTarget
-    ? liveProps.allNotes.filter((note) => note.id !== routeNote.id && note.outgoingLinks?.includes(noteTarget))
-    : []
+  const backlinks = useMemo(() => findBacklinks(liveProps.allNotes, routeNote), [liveProps.allNotes, routeNote])
   const fallback = getMobileRouteFallback(descriptor)
   const resolveRouteAsset = useCallback((source: string) => routeNote
     ? liveProps.onResolveAssetForNote(routeNote.id, source)
