@@ -1931,6 +1931,9 @@ function App() {
           tags: item.tags,
           title: item.path.split("/").pop()?.replace(/\.(?:canvas|md)$/i, "") ?? item.path,
         })))
+        if (generation !== indexGenerationRef.current) return
+        // 进入聚合页时只读到了先前的批次。后续正文随索引到达，避免每批重读整个库。
+        const aggregate = ["/todos", "/calendar"].includes(locationRef.current.pathname)
         const indexedByPath = new Map(batch.map((item) => [normalizeVaultPathIdentity(item.path), item]))
         setNotes((current) => current.map((note) => {
           const indexedNote = note.remotePath ? indexedByPath.get(normalizeVaultPathIdentity(note.remotePath)) : undefined
@@ -1939,12 +1942,18 @@ function App() {
             && !hasLocalChanges
             ? {
                 ...note,
+                ...(aggregate && !note.contentLoaded ? {
+                  baseContent: indexedNote.content,
+                  content: indexedNote.content,
+                  contentLoaded: true,
+                  searchText: indexedNote.searchText,
+                } : {}),
                 contentCached: true,
                 outgoingLinks: indexedNote.outgoingLinks,
                 frontmatter: indexedNote.frontmatter,
                 // 建索引前列表只有文件路径可显示；读到正文后同步补上真正的摘要。
                 preview: buildNotePreview(indexedNote.content, note.format),
-                readOnly: note.format === "canvas" || (note.source === "webdav" ? !note.contentLoaded : note.readOnly),
+                readOnly: note.format === "canvas" || (note.source === "webdav" ? !aggregate && !note.contentLoaded : note.readOnly),
                 revision: indexedNote.revision ?? note.revision,
                 tags: indexedNote.tags,
                 syncStatus: note.source === "webdav" ? note.syncStatus ?? "synced" : note.syncStatus,

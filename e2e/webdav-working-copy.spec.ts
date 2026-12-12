@@ -155,3 +155,15 @@ test("已有笔记修改后删除再恢复，手动同步应上传最新正文",
   await page.getByRole("button", { name: "同步当前笔记库" }).click()
   await expect.poll(() => server.readFile("/Swell/甲.md"), { message: "远端正文应包含恢复前的编辑" }).toBe("原文甲追加甲")
 })
+
+test("连接后立即打开待办，索引完成时不必离开页面就能看到全部任务", async ({ page }) => {
+  const tasks = Array.from({ length: 16 }, (_, index) => "跟进项目 " + (index + 1))
+  await connect(page, Object.fromEntries(tasks.map((task, i) => [String(i + 1).padStart(2, "0"), "- [ ] " + task])))
+  await page.evaluate(() => { location.hash = "/todos" })
+  const progress = page.locator(".route-hint")
+  await expect(progress).toContainText("正在读取全库正文")
+  await expect(progress).toContainText("已聚合缓存正文")
+  const rows = page.locator(".todo-row strong")
+  await expect(rows).toHaveCount(tasks.length)
+  expect((await rows.allTextContents()).sort()).toEqual(tasks.sort())
+})
