@@ -35,6 +35,8 @@ export async function seedCapabilityNote(page: Page, content: string, readOnly =
   }, { content, readOnly, secondContent })
   await page.reload()
   const mobile = page.locator(".mobile-workspace:visible")
+  // 等工作区挂载后再区分桌面与移动端，避免重载尚在启动时跳过移动端导航。
+  await expect(mobile.or(page.locator(".note-editor:visible .cm-content")).first()).toBeVisible()
   if (await mobile.count()) {
     if (await mobile.getAttribute("data-screen") === "library") await mobile.getByRole("button", { name: /^测试 \d+$/ }).click()
     if (await mobile.getAttribute("data-screen") !== "editor") await mobile.locator(".note-list-row").getByText("第一篇", { exact: true }).click()

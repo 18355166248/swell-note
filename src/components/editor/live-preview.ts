@@ -1318,6 +1318,8 @@ function buildLivePreviewDecorations(view: EditorView, forcedRanges?: readonly D
             const line = view.state.doc.lineAt(node.from)
             const presentation = readImageWidthComment(view.state.sliceDoc(node.to, Math.min(node.to + 80, view.state.doc.length)))
             const imageTo = node.to + (presentation?.length ?? 0)
+            // 行内替换不能跨越换行。跨行 alt、标题或尺寸注释保留原文，避免整个编辑器初始化失败。
+            if (imageTo > line.to) return false
             const alone = line.text.trim() === view.state.sliceDoc(node.from, imageTo).trim()
             decorations.push(Decoration.replace({
               widget: new MarkdownImageWidget(alt, source, alone, view.state.facet(livePreviewOptions), node.from, imageTo, (() => { const title = node.node.getChild("LinkTitle"); return title ? view.state.sliceDoc(title.from + 1, title.to - 1) : reference?.title })(), view.state.readOnly, presentation?.width),

@@ -83,3 +83,16 @@ test("手机直接点按编辑图片，软键盘升起后能看见输入框和�
   await expect(caption).toBeVisible()
   expect(await capabilityContent(page)).toBe(updated)
 })
+
+test("跨行图片保留 Markdown 原文，重载后可继续编辑", async ({ page }) => {
+  const original = '前文\n\n![图](attachments/a.png\n  "标题")\n\n结尾'
+  await seedCapabilityNote(page, original)
+  const editor = page.locator(".note-editor:visible .cm-content")
+  await expect(editor).toContainText("attachments/a.png")
+  await page.reload()
+  await expect(editor).toContainText("结尾")
+  await editor.focus()
+  await page.keyboard.press("ControlOrMeta+End")
+  await page.keyboard.insertText("追加")
+  await expect.poll(() => capabilityContent(page)).toBe(original + "追加")
+})
