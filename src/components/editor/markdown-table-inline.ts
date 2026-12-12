@@ -15,7 +15,7 @@ export type TableInlineOptions = {
   onOpenWikiLink?: (target: string) => void
   onResolveAsset?: (source: string) => Promise<VaultAsset | null>
   // 单元格进入/退出编辑以及编辑中移动选区时，向工具栏汇报行内格式状态；null 表示离开单元格编辑。
-  onTableFormatState?: (state: { code: boolean; emphasis: boolean; strike: boolean; strong: boolean } | null) => void
+  onTableFormatState?: (state: { code: boolean; emphasis: boolean; strike: boolean; strong: boolean } | null, hasSelection?: boolean) => void
   tableStorageKey?: string
 }
 

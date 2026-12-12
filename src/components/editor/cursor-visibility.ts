@@ -108,6 +108,10 @@ export function scrollCursorIntoView(view: EditorView) {
 export function scrollElementIntoVisibleBand(element: HTMLElement, margin = 12, cursor: CursorRect = element.getBoundingClientRect()) {
   const scroller = findScrollParent(element)
   if (!scroller) return
-  const delta = computeScrollAdjustment(cursor, resolveVisibleBand(element, scroller), margin)
+  const band = resolveVisibleBand(element, scroller)
+  // 窄屏能容纳整组控件时连同保存按钮一起露出，横屏空间不足时优先保住输入框。
+  const form = element.closest(".cm-md-image-form")?.getBoundingClientRect()
+  const target = form && form.height + margin * 2 <= band.bottom - band.top ? form : cursor
+  const delta = computeScrollAdjustment(target, band, margin)
   if (delta !== 0) scroller.scrollTop += delta
 }

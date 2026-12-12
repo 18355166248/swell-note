@@ -1652,9 +1652,16 @@ html[data-resizing-pane="true"], html[data-resizing-pane="true"] * { cursor: col
 .markdown-editor-shell .cm-md-image-block img { max-height: 480px; object-fit: contain; }
 .cm-md-image-tools { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 0; font: 12px/1.4 var(--font-sans); color: var(--muted-foreground); }
 .cm-md-image-tools button, .cm-md-image-tools select { border: 1px solid var(--border); border-radius: 5px; padding: 6px 8px; background: var(--background); color: var(--foreground); cursor: pointer; }
-.cm-md-image-tools input { min-width: 160px; max-width: 100%; padding: 6px; border: 1px solid var(--border); }
+.cm-md-image-form { display: grid; width: 100%; max-width: 420px; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
+.cm-md-image-form input { grid-column: 1 / -1; min-width: 0; width: 100%; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--background); color: var(--foreground); }
+.cm-md-image-form input:focus { outline: 2px solid var(--primary); outline-offset: -2px; }
+.cm-md-image-form button:first-of-type { background: var(--primary); color: var(--primary-foreground); }
 .cm-md-image-tools button:hover { background: var(--muted); }
-@media (max-width: 640px) { .cm-md-image-tools button, .cm-md-image-tools select { min-height: 44px; } }
+.cm-md-image-form button:first-of-type:hover { background: var(--primary); opacity: .9; }
+@media (max-width: 767px), (hover: none) and (pointer: coarse) {
+  .cm-md-image-tools :is(button, select, input) { min-height: 44px; }
+  .cm-md-image-form input { font-size: 16px; }
+}
 
 .cm-md-image-tools button:disabled { opacity: .4; cursor: default; }
 

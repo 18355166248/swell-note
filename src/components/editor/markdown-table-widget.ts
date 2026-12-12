@@ -1279,10 +1279,11 @@ export class TableWidget extends WidgetType {
     const reportFormat = () => {
       if (finished || !input.isConnected) return
       this.reportedFormatState = true
-      this.options.onTableFormatState?.(detectCellInlineMarks(input.value, input.selectionStart, input.selectionEnd))
+      this.options.onTableFormatState?.(detectCellInlineMarks(input.value, input.selectionStart, input.selectionEnd), input.selectionStart !== input.selectionEnd)
     }
     reportFormat()
-    for (const type of ["input", "keyup", "mouseup", "select"] as const) {
+    // 拖动手机选区手柄或点按收起选区时，不一定有 keyup/mouseup。
+    for (const type of ["input", "keyup", "mouseup", "select", "selectionchange"] as const) {
       input.addEventListener(type, reportFormat)
     }
 
@@ -1348,7 +1349,9 @@ export class TableWidget extends WidgetType {
       },
       replace: (from, to, text) => {
         input.setRangeText(text, from, to, "select")
-        commit({ row: rowIndex + 1, column: columnIndex })
+        // 剪切后原格继续输入，不能让重建后的光标跳到格尾。
+        const selection = text === "" ? { from, to: from, direction: input.selectionDirection } : undefined
+        commit({ row: rowIndex + 1, column: columnIndex, selection })
       },
     })
     // 键盘弹起会压掉下半屏：焦点在单元格 textarea 上时 CodeMirror 已失焦，

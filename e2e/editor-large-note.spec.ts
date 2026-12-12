@@ -48,11 +48,31 @@ test("密集本地图片按可见范围读取", async ({ page }) => {
   const initial = await reads()
   console.log({ reads: initial, mounted: await tiles.count() })
   expect(initial).toBeLessThan(16)
+  // 首屏缺失的附件可原地重试，屏外最后一张则必须等滚到附近才读到这份真实缓存。
+  await page.evaluate(async () => {
+    const cacheId = "editor-capability-test"
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open("swell-note-vault-cache", 3)
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    const data = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1sAAAAASUVORK5CYII="), (byte) => byte.charCodeAt(0))
+    const tx = db.transaction("attachments", "readwrite")
+    for (const index of [0, 63]) {
+      const path = "/Swell/测试/attachments/" + index + ".png"
+      tx.objectStore("attachments").put({ key: cacheId + "\u0000" + path, cacheId, path, data, mimeType: "image/png", status: "synced" })
+    }
+    await new Promise<void>((resolve, reject) => { tx.oncomplete = () => resolve(); tx.onabort = () => reject(tx.error) })
+    db.close()
+  })
+  await tiles.first().getByRole("button", { name: "重试" }).click()
+  await expect(tiles.first()).toHaveAttribute("data-image-status", "loaded")
+  const beforeScroll = await reads()
   const scroller = page.locator('.note-editor:visible [data-slot="scroll-area-viewport"]').filter({ has: page.locator(".cm-content") }).first()
   // 虚拟行首次挂载后会用真实图片工具栏高度替换估算值，滚动范围也随之变化。
   await expect.poll(async () => {
     await scroller.evaluate((node) => { node.scrollTop = node.scrollHeight })
-    return page.locator('.cm-md-image[title="插图63"][data-image-status="error"]').count()
+    return page.locator('.cm-md-image[title="插图63"][data-image-status="loaded"]').count()
   }).toBe(1)
-  expect(await reads()).toBeGreaterThan(initial)
+  expect(await reads()).toBeGreaterThan(beforeScroll)
 })

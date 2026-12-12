@@ -560,6 +560,28 @@ describe("MarkdownEditor", () => {
     Reflect.deleteProperty(navigator, "clipboard")
   })
 
+  it.each(["剪切", "粘贴"])("菜单%s等待授权时开始中文组词，不改写选区", async (action) => {
+    const handle = createRef<MarkdownEditorHandle>()
+    let finish!: () => void
+    const pending = new Promise<void>((resolve) => { finish = resolve })
+    const clipboard = { writeText: () => pending, readText: async () => { await pending; return "新文字" } }
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard })
+    mount(<MarkdownEditor compact onChange={() => {}} ref={handle} value="保留选区" />)
+    const view = editorView()
+    try {
+      act(() => { view.dispatch({ selection: { anchor: 0, head: 2 } }) })
+      const done = action === "剪切" ? handle.current!.cutSelection() : handle.current!.pasteAtSelection()
+      act(() => { view.contentDOM.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })) })
+      finish()
+      await expect(done).resolves.toBe(false)
+      expect(view.state.doc.toString()).toBe("保留选区")
+      expect(view.state.selection.main).toMatchObject({ from: 0, to: 2 })
+    } finally {
+      act(() => { view.contentDOM.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })) })
+      Reflect.deleteProperty(navigator, "clipboard")
+    }
+  })
+
   it("工具栏复制与剪切支持多个选区并按同一批范围删除", async () => {
     const handle = createRef<MarkdownEditorHandle>()
     const writeText = vi.fn().mockResolvedValue(undefined)

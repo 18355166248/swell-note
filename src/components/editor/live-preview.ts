@@ -44,6 +44,7 @@ export type LivePreviewOptions = TableInlineOptions & CompatibilityBlockOptions 
    * 表格退回源码形态。这里同时作为「字段可能缺失」的判据，避免读字段时抛错。
    */
   tableEditing?: boolean
+  compact?: boolean
 }
 
 export type { EditorLinkTap }
@@ -240,6 +241,45 @@ export class MarkdownTextWidget extends WidgetType {
   ignoreEvent() { return true }
 }
 
+// 表单独占图片操作区，避免窄屏上键盘弹起后还要绕过尺寸、删除等按钮。
+function openImageForm(view: EditorView, tools: HTMLElement, trigger: HTMLButtonElement, inputs: HTMLInputElement[], applyLabel: string, cancelLabel: string, save: () => void) {
+  const actions = Array.from(tools.children)
+  const form = document.createElement("span")
+  form.className = "cm-md-image-form"
+  const apply = document.createElement("button"), cancel = document.createElement("button")
+  apply.type = cancel.type = "button"
+  apply.textContent = applyLabel
+  cancel.textContent = cancelLabel
+  const original = inputs.map((input) => input.value)
+  const dismiss = () => {
+    tools.replaceChildren(...actions)
+    view.requestMeasure()
+    trigger.focus({ preventScroll: true })
+  }
+  const submit = () => {
+    // 原样保存时不重写引用式图片，也不产生空的撤销记录。
+    if (inputs.every((input, index) => input.value === original[index])) return dismiss()
+    save()
+    // 地址去掉首尾空格后也可能没有变化，此时旧表单不会随装饰重建卸载。
+    if (form.isConnected && inputs.every((input) => input.validity.valid)) dismiss()
+  }
+  apply.addEventListener("click", submit)
+  cancel.addEventListener("click", dismiss)
+  for (const input of inputs) {
+    input.enterKeyHint = "done"
+    input.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.keyCode === 229) return
+      if (event.key === "Enter") { event.preventDefault(); submit() }
+      if (event.key === "Escape") { event.preventDefault(); dismiss() }
+    })
+  }
+  form.append(...inputs, apply, cancel)
+  tools.replaceChildren(form)
+  view.requestMeasure()
+  inputs[0].focus()
+  inputs[0].select()
+}
+
 const pendingImageReads = new WeakMap<HTMLElement, IntersectionObserver>()
 
 // 编辑态原本把 ![alt](src) 原样摊成源码，图多的笔记等于在看源文件。
@@ -314,20 +354,30 @@ export class MarkdownImageWidget extends WidgetType {
       const imageTools = document.createElement("span")
       tools = imageTools
       imageTools.className = "cm-md-image-tools"
+      imageTools.dataset.imageFrom = String(this.from)
       imageTools.setAttribute("role", "group")
       imageTools.setAttribute("aria-label", "图片操作")
       const button = (label: string, run: () => void) => {
         const button = document.createElement("button")
         button.type = "button"; button.textContent = label
+        button.dataset.imageAction = label
         button.addEventListener("mousedown", (event) => event.preventDefault())
         button.addEventListener("click", (event) => { event.preventDefault(); event.stopPropagation(); run() })
         imageTools.append(button)
         return button
       }
-      const replace = (text: string) => {
+      const replace = (text: string, returnTo?: "说明" | "更换" | "图片宽度") => {
         // 浮层操作只作用于创建时的图片；源文本变化时拒绝覆盖新内容。
-        if (view.state.readOnly || view.state.sliceDoc(this.from!, this.to!) !== sourceText) return
-        view.dispatch({ changes: { from: this.from!, to: this.to!, insert: text }, userEvent: "input.image", annotations: isolateHistory.of("full") })
+        if (!host.isConnected || view.state.readOnly || view.state.sliceDoc(this.from!, this.to!) !== sourceText) return
+        if (text === sourceText) return
+        const transaction = view.state.update({ changes: { from: this.from!, to: this.to!, insert: text }, userEvent: "input.image", annotations: isolateHistory.of("full") })
+        view.dispatch(transaction)
+        if (view.state !== transaction.state || !view.dom.isConnected) return
+        // 手机回到正文会唤起键盘、滚向旧光标，优先把焦点交还原位置的图片操作。
+        if (returnTo && view.state.facet(livePreviewOptions).compact) {
+          const action = view.contentDOM.querySelector<HTMLElement>(`[data-image-from="${this.from}"] [data-image-action="${returnTo}"]`)
+          if (action) { action.focus({ preventScroll: true }); return }
+        }
         // select/button/input 会随装饰重建而卸载，主动把焦点交还编辑器，不能落到 body。
         view.focus()
       }
@@ -349,6 +399,7 @@ export class MarkdownImageWidget extends WidgetType {
         })
         const sizes = document.createElement("select")
         sizes.setAttribute("aria-label", "图片宽度")
+        sizes.dataset.imageAction = "图片宽度"
         for (const [value, label] of [["", "自适应"], ["240", "小 · 240"], ["480", "中 · 480"], ["720", "大 · 720"]]) {
           const option = document.createElement("option"); option.value = value; option.textContent = label; sizes.append(option)
         }
@@ -359,39 +410,34 @@ export class MarkdownImageWidget extends WidgetType {
         sizes.addEventListener("change", () => {
           // 改尺寸保留整条原始引用（含 title、转义和路径）；只替换独立的宽度注释。
           const reference = this.width === undefined ? sourceText : sourceText.slice(0, -imageWidthComment(this.width).length)
-          replace(reference + imageWidthComment(sizes.value ? Number(sizes.value) : "auto"))
+          replace(reference + imageWidthComment(sizes.value ? Number(sizes.value) : "auto"), "图片宽度")
         })
         imageTools.append(sizes)
         const captionButton = button("说明", () => {
-          if (imageTools.querySelector("input")) { imageTools.querySelector("input")?.focus(); return }
           const altInput = document.createElement("input"), titleInput = document.createElement("input")
           altInput.value = unescapeMarkdownImageText(this.alt); altInput.setAttribute("aria-label", "图片替代文字")
           titleInput.value = unescapeMarkdownImageText(this.title ?? ""); titleInput.setAttribute("aria-label", "图片说明")
           altInput.placeholder = "替代文字"; titleInput.placeholder = "悬停说明"
-          const apply = document.createElement("button"), cancel = document.createElement("button")
-          apply.type = cancel.type = "button"; apply.textContent = "保存说明"; cancel.textContent = "取消说明"
-          const dismiss = () => { altInput.remove(); titleInput.remove(); apply.remove(); cancel.remove(); captionButton.focus() }
-          const save = () => replace(buildImageReference(altInput.value, this.source, titleInput.value, this.width))
-          apply.addEventListener("click", save); cancel.addEventListener("click", dismiss)
-          for (const input of [altInput, titleInput]) input.addEventListener("keydown", (event) => {
-            if (event.isComposing) return
-            if (event.key === "Enter") { event.preventDefault(); save() }
-            if (event.key === "Escape") { event.preventDefault(); dismiss() }
+          openImageForm(view, imageTools, captionButton, [altInput, titleInput], "保存说明", "取消说明", () => {
+            replace(buildImageReference(altInput.value, this.source, titleInput.value, this.width), "说明")
           })
-          imageTools.append(altInput, titleInput, apply, cancel); altInput.focus(); altInput.select()
         })
         const replaceButton = button("更换", () => {
-          if (imageTools.querySelector("input")) { imageTools.querySelector("input")?.focus(); return }
           const input = document.createElement("input")
-          input.type = "text"; input.value = this.source; input.setAttribute("aria-label", "图片地址或附件路径")
-          const apply = document.createElement("button"); apply.type = "button"; apply.textContent = "应用"
-          const cancel = document.createElement("button"); cancel.type = "button"; cancel.textContent = "取消"
-          const dismiss = () => { input.remove(); apply.remove(); cancel.remove(); replaceButton.focus() }
-          cancel.addEventListener("click", dismiss)
-          const save = () => { const path = input.value.trim(); if (!path || /[\n\r<>]/.test(path) || /^[a-z][a-z\d+.-]*:/i.test(path) && !/^https?:/i.test(path)) { input.setCustomValidity("请输入附件路径或 HTTP(S) 地址"); input.reportValidity(); return }; replace(buildImageReference(unescapeMarkdownImageText(this.alt), path, unescapeMarkdownImageText(this.title ?? ""), this.width)) }
-          apply.addEventListener("click", save)
-          input.addEventListener("keydown", (event) => { if (event.isComposing) return; if (event.key === "Enter") { event.preventDefault(); save() }; if (event.key === "Escape") { dismiss() } })
-          imageTools.append(input, apply, cancel); input.focus(); input.select()
+          input.value = this.source
+          input.setAttribute("aria-label", "图片地址或附件路径")
+          input.autocapitalize = "none"
+          input.spellcheck = false
+          input.addEventListener("input", () => input.setCustomValidity(""))
+          openImageForm(view, imageTools, replaceButton, [input], "应用", "取消", () => {
+            const path = input.value.trim()
+            if (!path || /[\n\r<>]/.test(path) || /^[a-z][a-z\d+.-]*:/i.test(path) && !/^https?:/i.test(path)) {
+              input.setCustomValidity("请输入附件路径或 HTTP(S) 地址")
+              input.reportValidity()
+              return
+            }
+            replace(buildImageReference(unescapeMarkdownImageText(this.alt), path, unescapeMarkdownImageText(this.title ?? ""), this.width), "更换")
+          })
         })
         button("删除", () => replace(""))
       }

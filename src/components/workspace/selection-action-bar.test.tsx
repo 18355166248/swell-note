@@ -71,7 +71,7 @@ describe("SelectionActionBar", () => {
     await click(bar.button("复制")!)
 
     expect(editor.copySelection).toHaveBeenCalledTimes(1)
-    expect(bar.hint()).toBe("")
+    expect(bar.hint()).toBe("已复制")
   })
 
   it("剪切与粘贴各自走对应的编辑器方法", async () => {

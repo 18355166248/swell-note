@@ -19,7 +19,7 @@ import { EditorControl } from "./core/editor-control"
 import type { EditorExtensionContext } from "./core/create-editor"
 import type { EditorSettings } from "./core/editor-types"
 import { editorSessionStore, sessionFields } from "./editor-session"
-import { bottomOverlayHeight, cursorRectAt, scrollCursorIntoView } from "./cursor-visibility"
+import { bottomOverlayHeight, cursorRectAt, scrollCursorIntoView, scrollElementIntoVisibleBand } from "./cursor-visibility"
 import { applyLinkTarget, detectFormatState, focusExistingLinkUrl, linkInsertion, linkTargetAt, linkTargetInText, removeLinkTarget, type EditorFormatState, type EditorLinkTarget, type InlineMarkKind, markdownInputEnhancements, toggleBlockFormat, toggleInlineMark, wrapSelectionAsLink } from "./markdown-input"
 import { createClipboardImageCoverage, htmlToMarkdown, isInlineMarkdownFragment, shouldInsertClipboardImageFiles, type HtmlImagePlaceholder } from "./html-to-markdown"
 import type {
@@ -306,6 +306,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       let frame = 0
       const follow = () => {
         frame = 0
+        const focused = document.activeElement
+        if (focused instanceof HTMLElement && host?.contains(focused) && focused.closest(".cm-md-image-tools")) {
+          scrollElementIntoVisibleBand(focused)
+          return
+        }
         const control = controlRef.current
         if (control?.hasFocus()) scrollCursorIntoView(control.getView())
       }
@@ -560,12 +565,16 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
             event.preventDefault()
             const pasteSessionKey = sessionKeyRef.current
             const pasteState = view.state
+            const owner = historyOwnerRef.current
             void pasteClipboardAtSnapshot(
               view,
               onInsertFiles,
               handlers.current.onPasteError,
               () => controlRef.current === control
                 && sessionKeyRef.current === pasteSessionKey
+                && owner === historyOwnerRef.current
+                && !control.isComposing()
+                && !activeTableEdit(view)
                 && handlers.current.onInsertFiles === onInsertFiles
                 && view.dom.isConnected
                 && !view.state.readOnly
@@ -1214,6 +1223,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         return createInsertion({ placeholders, position, retrySlots }, ownerSessionKey)
       },
       collapseSelection() {
+        const input = activeTableEdit(controlRef.current?.getView())?.input
+        if (input) {
+          input.setSelectionRange(input.selectionEnd, input.selectionEnd)
+          return
+        }
         controlRef.current?.dispatchCommand({ type: "selection.collapse" })
       },
       async copySelection() {
@@ -1223,7 +1237,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           ? input.value.slice(input.selectionStart, input.selectionEnd)
           : selectedMarkdownRanges(view).map((range) => range.text).join("\n")
         if (!selected) return false
-        return writeClipboardText(selected, "text")
+        return writeClipboardText(selected, input ? "selection" : "text")
       },
       async cutSelection() {
         const control = controlRef.current
@@ -1233,25 +1247,28 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         const selected = target
           ? target.input.value.slice(target.input.selectionStart, target.input.selectionEnd)
           : ranges.map((range) => range.text).join("\n")
-        if (!view || control!.getSettings().readOnly || !selected) return false
+        if (!control || !view || control.isComposing() || control.getSettings().readOnly || !selected) return false
+        const owner = historyOwnerRef.current
         const state = view.state
         const inputValue = target?.input.value
         const inputFrom = target?.input.selectionStart
         const inputTo = target?.input.selectionEnd
-        if (!await writeClipboardText(selected, "text")) return false
-        // 剪贴板授权可能异步返回；期间正文/选区变了就只复制，不删除任何新选区。
+        // 单元格原生选区就是要复制的文字，回退到系统复制时无需创建临时输入框打断编辑。
+        if (!await writeClipboardText(selected, target ? "selection" : "text")) return false
+        // 剪贴板授权可能异步返回；期间换笔记、开始组词或移动选区时，只复制，不删除。
+        if (controlRef.current !== control || owner !== historyOwnerRef.current || control.isComposing() || activeTableEdit(view) !== target) return false
+        if (view.state.doc !== state.doc || !view.state.selection.eq(state.selection) || view.state.readOnly || !view.dom.isConnected) return false
         if (target) {
-          if (activeTableEdit(view) !== target || target.input.value !== inputValue || target.input.selectionStart !== inputFrom || target.input.selectionEnd !== inputTo) return false
-          target.input.setRangeText("", inputFrom, inputTo, "end")
-          target.commit()
-        } else {
-          if (view.state.doc !== state.doc || !view.state.selection.eq(state.selection) || view.state.readOnly || !view.dom.isConnected) return false
-          view.dispatch({
-            changes: ranges.map((range) => ({ from: range.from, to: range.to })),
-            selection: { anchor: ranges[0].from },
-            userEvent: "delete.cut",
-          })
+          const { input } = target
+          if (input.value !== inputValue || input.selectionStart !== inputFrom || input.selectionEnd !== inputTo) return false
+          target.replace(input.selectionStart, input.selectionEnd, "")
+          return true
         }
+        view.dispatch({
+          changes: ranges.map((range) => ({ from: range.from, to: range.to })),
+          selection: { anchor: ranges[0].from },
+          userEvent: "delete.cut",
+        })
         view.focus()
         return true
       },
@@ -1396,7 +1413,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       async pasteAtSelection() {
         const control = controlRef.current
         const view = control?.getView()
-        if (!view || control!.getSettings().readOnly) return false
+        if (!control || !view || control.isComposing() || control.getSettings().readOnly) return false
+        const owner = historyOwnerRef.current
         const target = activeTableEdit(view)
         const state = view.state
         const onInsertFiles = handlers.current.onInsertFiles
@@ -1404,13 +1422,15 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         const inputSnapshot = target ? { value: target.input.value, from: target.input.selectionStart, to: target.input.selectionEnd } : undefined
         const isCurrentPaste = () => controlRef.current === control
           && sessionKeyRef.current === pasteSessionKey
+          && owner === historyOwnerRef.current
+          && !control.isComposing()
+          && activeTableEdit(view) === target
           && handlers.current.onInsertFiles === onInsertFiles
           && view.dom.isConnected
           && !view.state.readOnly
           && view.state.doc === state.doc
           && view.state.selection.eq(state.selection)
-          && (!target || (activeTableEdit(view) === target
-            && target.input.value === inputSnapshot?.value
+          && (!target || (target.input.value === inputSnapshot?.value
             && target.input.selectionStart === inputSnapshot.from
             && target.input.selectionEnd === inputSnapshot.to))
         let content
@@ -1609,11 +1629,12 @@ function commitLocalDrafts(view: EditorView | undefined) {
 // 不会因为父组件的每次渲染换引用而触发装饰整体重建。
 function livePreviewOptionsFor(
   settings: EditorSettings,
-  handlers: { current: { onLinkMenu?: (tap: EditorLinkTap) => void; onLoadWikiNote?: (target: string) => void; onOpenWikiLink?: (target: string) => void; onResolveAsset?: (source: string) => Promise<VaultAsset | null>; onResolveWikiNote?: (target: string) => EmbeddedWikiNoteResult; onFormatStateChange?: (state: EditorFormatState | null) => void } },
+  handlers: { current: { onLinkMenu?: (tap: EditorLinkTap) => void; onLoadWikiNote?: (target: string) => void; onOpenWikiLink?: (target: string) => void; onResolveAsset?: (source: string) => Promise<VaultAsset | null>; onResolveWikiNote?: (target: string) => EmbeddedWikiNoteResult; onFormatStateChange?: (state: EditorFormatState | null) => void; onSelectionChange?: (hasSelection: boolean) => void } },
   platform: "desktop" | "mobile",
 ): LivePreviewOptions {
   return {
     assetScope: settings.assetScope,
+    compact: platform === "mobile",
     onLoadWikiNote: (target) => handlers.current.onLoadWikiNote?.(target),
     onOpenWikiLink: (target) => handlers.current.onOpenWikiLink?.(target),
     // 移动端点按链接交给宿主菜单（打开/编辑/移除），桌面端与只读笔记维持单击直接打开。
@@ -1625,7 +1646,10 @@ function livePreviewOptionsFor(
     } : undefined,
     onResolveAsset: (source) => handlers.current.onResolveAsset?.(source) ?? Promise.resolve(null),
     onResolveWikiNote: (target) => handlers.current.onResolveWikiNote?.(target) ?? { status: "missing" },
-    onTableFormatState: (state) => handlers.current.onFormatStateChange?.(state ? { ...state, heading: 0 } : null),
+    onTableFormatState: (state, hasSelection) => {
+      handlers.current.onFormatStateChange?.(state ? { ...state, heading: 0 } : null)
+      if (platform === "mobile") handlers.current.onSelectionChange?.(Boolean(hasSelection))
+    },
     tableStorageKey: settings.assetScope,
   }
 }
