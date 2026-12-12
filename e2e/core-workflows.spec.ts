@@ -444,10 +444,15 @@ test.describe("核心笔记流程", () => {
     const workspace = page.locator(".mobile-workspace:visible")
 
     await workspace.getByText("测试", { exact: true }).first().click()
+    // 笔记库和列表有同名搜索框，等切入目录列表后再检验筛选和侧滑返回。
+    await expect(workspace).toHaveAttribute("data-screen", "notes")
     const listEntry = workspace.locator(".mobile-edge-swipe-current")
+    const secondNote = listEntry.locator(".note-list-row").getByText("第二篇", { exact: true })
+    await expect(secondNote).toBeVisible()
     const search = listEntry.getByRole("textbox", { name: "搜索笔记" })
     await search.fill("第一篇")
     await search.press("Enter")
+    await expect(secondNote).toHaveCount(0)
     await listEntry.evaluate((element) => { element.setAttribute("data-e2e-entry-identity", "kept-list") })
     await listEntry.getByText("第一篇", { exact: true }).first().click()
 
