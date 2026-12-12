@@ -45,13 +45,16 @@ async function cache(page: Page) {
       })
     }
     try {
-      const [vaults, documents] = await Promise.all([
-        all<{ notes: { id: string }[] }>("vaults"),
+      const [vaults, documents, attachments] = await Promise.all([
+        all<{ notes: { id: string }[]; trash?: unknown[] }>("vaults"),
         all<{ content: string }>("documents"),
+        all<{ path: string; data: ArrayBuffer }>("attachments"),
       ])
       return {
         ids: (vaults[0]?.notes ?? []).map(note => note.id),
         bodies: documents.map(doc => doc.content),
+        trashCount: vaults[0]?.trash?.length ?? 0,
+        files: attachments.map(item => [item.path, Array.from(new Uint8Array(item.data))]),
       }
     } finally { db.close() }
   })
@@ -86,4 +89,59 @@ test("同目录重名不能使两篇未上传笔记共用一份正文", async ({
   await expect(row(page, "丙")).toBeVisible()
   await expect.poll(async () => (await cache(page)).ids).toContain("webdav:/Swell/丙.md")
   expect((await cache(page)).bodies.sort()).toEqual(["原文甲追加甲", "原文乙追加乙"].sort())
+})
+
+async function moveToTrash(page: Page, title: string) {
+  await row(page, title).click({ button: "right" })
+  await page.getByRole("menuitem", { name: "删除笔记" }).click()
+  await page.getByRole("dialog").getByRole("button", { name: "删除笔记" }).click()
+  await expect.poll(async () => (await cache(page)).trashCount).toBe(1)
+}
+
+async function restore(page: Page, title: string) {
+  await page.evaluate(() => { location.hash = "/settings/trash" })
+  await page.getByRole("checkbox", { name: "全选" }).check()
+  await page.getByRole("button", { name: "批量恢复" }).click()
+  await expect.poll(async () => (await cache(page)).trashCount).toBe(0)
+  await page.evaluate(() => { location.hash = "/notes/view/all" })
+  await openNote(page, title)
+}
+
+test("新建图文笔记首次上传前移入回收站，恢复后仍能读到图片", async ({ page }) => {
+  const server = await connect(page)
+  await page.getByRole("button", { name: "新建笔记", exact: true }).click()
+  await expect(titleField(page)).toHaveValue("")
+  await expect(editor(page)).toBeVisible()
+  await titleField(page).click()
+  await titleField(page).fill("带图草稿")
+  await titleField(page).press("Enter")
+  await expect(row(page, "带图草稿")).toBeVisible()
+  await editor(page).focus()
+  await page.keyboard.insertText("照片记录")
+  await expect.poll(async () => (await cache(page)).bodies).toContain("照片记录")
+  await editor(page).evaluate((node) => {
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+    const transfer = new DataTransfer()
+    transfer.items.add(new File([Uint8Array.from(atob(png), c => c.charCodeAt(0))], "示意图.png", { type: "image/png" }))
+    node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }))
+  })
+  await expect.poll(async () => (await cache(page)).bodies.join("")).toContain("attachments/")
+  const before = await cache(page)
+  expect(before.files).toHaveLength(1)
+  await moveToTrash(page, "带图草稿")
+  const requests = server.log.length
+  await page.getByRole("button", { name: "同步当前笔记库" }).click()
+  await expect.poll(() => server.log.length).toBeGreaterThan(requests)
+  await expect(page.getByRole("button", { name: "同步当前笔记库" })).toBeEnabled()
+  expect(server.log.slice(requests).some(line => line.startsWith("PUT /Swell/attachments/"))).toBe(false)
+  await page.reload()
+  await expect(row(page, "甲")).toBeVisible()
+  await restore(page, "带图草稿")
+  const after = await cache(page)
+  expect(after.bodies.join("")).toContain("attachments/")
+  expect(after.files, "恢复时应同时恢复尚未上传的附件路径和字节").toEqual(before.files)
+  await page.evaluate(() => { location.hash = "/settings/storage" })
+  const downloaded = page.waitForEvent("download", { timeout: 8000 })
+  await page.getByRole("button", { name: /备份 ZIP/ }).click()
+  expect((await downloaded).suggestedFilename()).toMatch(/zip$/)
 })

@@ -15,6 +15,7 @@ import {
   loadLastVaultCache,
   rememberVaultCache,
   loadVaultCache,
+  purgeTrashAttachments,
   queueVaultAttachment,
   renameCachedWebDavTag,
   remapVaultAttachmentsForDirectory,
@@ -478,6 +479,21 @@ describe("vault cache", () => {
         syncStatus: "modified",
       })],
     })
+  })
+
+  it("回收站暂停未上传附件，永久清理跳过其他笔记仍引用的文件", async () => {
+    const note = { id: "draft", title: "草稿", contentLoaded: true, content: "![图](a.png)", remotePath: "/draft.md", updatedAt: "", preview: "", starred: false }
+    const image = await queueVaultAttachment({ cacheId: "cache", noteId: note.id, path: "/a.png", data: new ArrayBuffer(5) })
+    const shared = await queueVaultAttachment({ cacheId: "cache", noteId: note.id, path: "/b.png", data: new ArrayBuffer(4) })
+    await updateVaultAttachmentStatus(image, "failed", "断网")
+    const trash = [{ id: "trash", kind: "folder" as const, notes: [note], source: "webdav" as const, deletedAt: Date.now(), originalPath: "/" }]
+    const notes = [{ ...note, id: "active", remotePath: "/other.md", content: "![共享](b.png)" }]
+    await saveVaultCache({ id: "cache", activeNoteId: "active", sourceKind: "webdav", label: "测试", notes, trash, savedAt: 1 })
+    expect(await listPendingVaultAttachments("cache")).toMatchObject([{ path: shared.path, noteId: "active" }])
+    expect(await listPendingVaultAttachments("cache", { notes: [note, ...notes], trash: [] })).toHaveLength(2)
+    await purgeTrashAttachments("cache", { notes, trash }, new Set(["trash"]))
+    expect(await loadVaultAttachment("cache", image.path)).toBeNull()
+    expect(await loadVaultAttachment("cache", shared.path)).not.toBeNull()
   })
 
   it("持久化附件队列、同步状态并随 Vault 缓存删除", async () => {

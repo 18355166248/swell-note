@@ -1,3 +1,5 @@
+import { extractAttachmentSources } from "@/services/vault/attachment-maintenance"
+import { resolveVaultAssetPath } from "@/services/vault/vault-path"
 import type { Note } from "@/types/note"
 import type { VaultSourceKind } from "@/services/vault/vault-adapter"
 import type { TrashEntry } from "@/services/trash/trash-entry"
@@ -132,13 +134,75 @@ export async function loadVaultAttachment(cacheId: string, path: string) {
   return entry ?? null
 }
 
-export async function listPendingVaultAttachments(cacheId: string) {
-  const database = await openDatabase()
-  const entries = await requestResult<VaultAttachmentCacheEntry[]>(
-    database.transaction(ATTACHMENT_STORE, "readonly").objectStore(ATTACHMENT_STORE).index("cacheId").getAll(cacheId),
-  )
-  database.close()
-  return entries.filter((entry) => entry.status !== "synced").sort((left, right) => left.createdAt - right.createdAt)
+type AttachmentScope = Pick<VaultCacheSnapshot, "notes" | "trash">
+
+// 移入回收站不能销毁唯一的本地二进制，也不能把已删除的草稿附件提前上传。
+// 按删除时间区分后来复用同一路径的新稿。仅有待处理附件命中回收站时才检查共享引用。
+async function splitTrashAttachments(cacheId: string, entries: VaultAttachmentCacheEntry[], scope: AttachmentScope) {
+  const deletedAt = new Map<string, number>()
+  for (const item of scope.trash ?? []) {
+    if (item.source !== "webdav") continue
+    for (const note of item.notes) deletedAt.set(note.id, Math.max(deletedAt.get(note.id) ?? 0, item.deletedAt))
+  }
+  const archived = new Set(entries.filter((entry) =>
+    entry.status !== "synced" && entry.createdAt <= (deletedAt.get(entry.noteId) ?? -1),
+  ))
+  if (!archived.size) return { active: entries, archived: [] }
+
+  const live = scope.notes.filter((note) => note.pendingOperation !== "delete")
+  const documents = live.some((note) => !note.contentLoaded)
+    ? new Map((await listCachedNoteDocuments(cacheId)).map((doc) => [doc.noteId, doc.content]))
+    : new Map<string, string>()
+  const owners = new Map<string, string>()
+  for (const note of live) {
+    const body = note.contentLoaded ? note.content : documents.get(note.id)
+    if (!body || !note.remotePath) continue
+    for (const source of extractAttachmentSources(body)) {
+      const path = resolveVaultAssetPath(note.remotePath, source)
+      if (path) owners.set(path, note.id)
+    }
+  }
+  const active: VaultAttachmentCacheEntry[] = []
+  for (const entry of entries) {
+    if (!archived.has(entry)) active.push(entry)
+    else {
+      const owner = owners.get(entry.path)
+      if (owner) {
+        archived.delete(entry)
+        active.push({ ...entry, noteId: owner })
+      }
+    }
+  }
+  return { active, archived: [...archived] }
+}
+
+export async function listWorkingCopyAttachments(cacheId: string, scope?: AttachmentScope) {
+  const entries = await listVaultAttachments(cacheId)
+  if (!entries.some((entry) => entry.status !== "synced")) return entries
+  if (!scope) {
+    // 重连时必须读取目标库的回收站，不能借用仍显示在界面上的旧库。
+    const database = await openDatabase()
+    try {
+      scope = await requestResult<VaultCacheSnapshot | undefined>(
+        database.transaction(VAULT_STORE).objectStore(VAULT_STORE).get(cacheId),
+      )
+    } finally { database.close() }
+  }
+  return scope?.trash?.length ? (await splitTrashAttachments(cacheId, entries, scope)).active : entries
+}
+
+export async function listPendingVaultAttachments(cacheId: string, scope?: AttachmentScope) {
+  return (await listWorkingCopyAttachments(cacheId, scope)).filter((entry) => entry.status !== "synced")
+}
+
+export async function purgeTrashAttachments(cacheId: string, scope: AttachmentScope, purged: ReadonlySet<string>) {
+  const trash = scope.trash ?? []
+  const retained = trash.filter((item) => !purged.has(item.id)).flatMap((item) => item.notes)
+  const { archived } = await splitTrashAttachments(cacheId, await listVaultAttachments(cacheId), {
+    notes: [...scope.notes, ...retained],
+    trash: trash.filter((item) => purged.has(item.id)),
+  })
+  await deleteVaultAttachments(archived.map((entry) => entry.key))
 }
 
 export async function listVaultAttachments(cacheId: string) {

@@ -73,7 +73,8 @@ import {
   deleteSyncedVaultAttachments,
   discardPendingVaultAttachments,
   listPendingVaultAttachments,
-  listVaultAttachments,
+  listWorkingCopyAttachments,
+  purgeTrashAttachments,
   listCachedNoteDocuments,
   listVaultCaches,
   loadVaultAttachment,
@@ -663,7 +664,7 @@ function App() {
       return
     }
     let cancelled = false
-    void listPendingVaultAttachments(activeCacheMeta.id)
+    void listPendingVaultAttachments(activeCacheMeta.id, { notes: notesRef.current, trash: trashEntries })
       .then((entries) => {
         if (cancelled) return
         setPendingAttachmentCount(entries.length)
@@ -675,7 +676,7 @@ function App() {
         setFailedAttachmentCount(0)
       })
     return () => { cancelled = true }
-  }, [activeCacheMeta])
+  }, [activeCacheMeta, trashEntries])
 
   useEffect(() => registerLifecycleSave(async () => {
     // 定时器里的内容就是最近一笔待保存正文；先转为实际任务，再等待路径队列排空。
@@ -2411,11 +2412,6 @@ function App() {
         if (scope.isCurrent() && activeCacheIdRef.current === cacheId) latestCacheSnapshotRef.current = persisted
         return persisted.notes
       },
-      onDeleteCommitted: async (pendingNote) => {
-        await discardPendingVaultAttachments(cacheId, new Set([pendingNote.id]))
-        const remaining = await listPendingVaultAttachments(cacheId)
-        if (scope.isCurrent() && activeCacheIdRef.current === cacheId) setPendingAttachmentCount(remaining.length)
-      },
       onEvent: (event) => {
         if (!scope.isCurrent() || activeCacheIdRef.current !== cacheId) return
         if (event.type === "start") {
@@ -4102,11 +4098,6 @@ function App() {
     const createdIds = new Set(notes
       .filter((note) => candidateIds.has(note.id) && note.pendingOperation === "create")
       .map((note) => note.id))
-    if (activeCacheMeta?.sourceKind === "webdav" && createdIds.size > 0) {
-      void discardPendingVaultAttachments(activeCacheMeta.id, createdIds)
-        .then(() => listPendingVaultAttachments(activeCacheMeta.id))
-        .then((entries) => setPendingAttachmentCount(entries.length))
-    }
     // 已上传文件进入可撤销墓碑；从未上传的新文件直接撤销创建，因此不会产生远端 DELETE。
     setNotes((current) => current
       .filter((note) => !createdIds.has(note.id))
@@ -4232,11 +4223,6 @@ function App() {
       return
     }
     const notePath = note.remotePath
-    if (isWebDavNote && note.pendingOperation === "create" && activeCacheMeta?.sourceKind === "webdav") {
-      await discardPendingVaultAttachments(activeCacheMeta.id, new Set([note.id]))
-      setPendingAttachmentCount((await listPendingVaultAttachments(activeCacheMeta.id)).length)
-    }
-
     if (note.pendingOperation === "create") {
       const currentIndex = notes.findIndex((candidate) => candidate.id === note.id)
       const remainingNotes = notes.filter((candidate) => candidate.id !== note.id)
@@ -4514,6 +4500,16 @@ function App() {
 
   const purgeTrashEntries = async (entryIds: ReadonlySet<string>) => {
     const entries = trashEntries.filter((entry) => entryIds.has(entry.id))
+    if (activeCacheMeta?.sourceKind === "webdav") {
+      try {
+        // 手动永久删除和到期清理共用此入口，仍在使用的附件必须保留。
+        await purgeTrashAttachments(activeCacheMeta.id, { notes: notesRef.current, trash: trashEntries }, entryIds)
+        if (activeCacheIdRef.current !== activeCacheMeta.id) return
+      } catch (error) {
+        setVaultError(error instanceof Error ? error.message : "清理回收站附件失败")
+        return
+      }
+    }
     const purgedIds = new Set<string>()
     for (const entry of entries) {
       try {
@@ -4720,7 +4716,7 @@ function App() {
           requiresLocalContent: note.syncStatus === "modified" || note.syncStatus === "conflict" || note.pendingOperation === "create" || note.writeContentAfterMove,
           storagePath: note.remotePath ?? "",
         })),
-        cachedAttachments: (await listVaultAttachments(activeCacheMeta.id)).map((entry) => ({
+        cachedAttachments: (await listWorkingCopyAttachments(activeCacheMeta.id, { notes: notesRef.current, trash: trashEntries })).map((entry) => ({
           data: new Uint8Array(entry.data),
           mimeType: entry.mimeType,
           path: toBackupDisplayPath(entry.path),
