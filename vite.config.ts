@@ -2,11 +2,11 @@
 import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import process from "node:process";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin } from "vite";
 
-// @ts-expect-error process is a nodejs global
 const host = process.env.TAURI_DEV_HOST;
 
 // Markdown 本身与它静态依赖的几个语法必须随编辑器一起就位；其余语言只在代码块用到时才加载。
@@ -35,11 +35,11 @@ function offlineShell(): Plugin {
         resources.add(file);
         if (chunk.type !== "chunk") return;
         for (const dependency of chunk.imports) collect(dependency);
-        for (const css of chunk.viteMetadata?.importedCss ?? []) resources.add(css);
-        for (const asset of chunk.viteMetadata?.importedAssets ?? []) {
+        chunk.viteMetadata?.importedCss.forEach(css => resources.add(css));
+        chunk.viteMetadata?.importedAssets.forEach(asset => {
           // 公式字体同时提供三套格式，现代浏览器只需预缓存 woff2。
           if (!/\.(?:ttf|woff)$/.test(asset)) resources.add(asset);
-        }
+        });
       }
       for (const item of Object.values(bundle)) {
         if (item.type === "chunk" && (item.isEntry || ["markdown-editor", "markdown-preview", "calendar-page"].includes(item.name))) {
@@ -47,9 +47,9 @@ function offlineShell(): Plugin {
         }
       }
       const html = await readFile(path.join(dir, "index.html"), "utf8");
-      for (const match of html.matchAll(/(?:href|src)="\/(assets\/[^"]+)"/g)) resources.add(match[1]);
+      for (const match of Array.from(html.matchAll(/(?:href|src)="\/(assets\/[^"]+)"/g))) resources.add(match[1]);
       const script = await readFile(path.join(__dirname, "public/sw.js"), "utf8");
-      const assets = [...resources].sort().map(file => "/" + file);
+      const assets = Array.from(resources).sort().map(file => "/" + file);
       const hash = createHash("sha256").update(html).update(script).update(JSON.stringify(assets));
       for (const file of ["manifest.webmanifest", "swell-note.svg"]) hash.update(await readFile(path.join(dir, file)));
       const version = hash.digest("hex").slice(0, 16);
@@ -63,6 +63,8 @@ function offlineShell(): Plugin {
 export default defineConfig(async () => ({
   plugins: [react(), tailwindcss(), offlineShell()],
   test: {
+    // 新版 Node 的全局 localStorage 会遮蔽 jsdom 的独立存储。只在支持该参数的测试进程里关闭。
+    execArgv: process.allowedNodeEnvironmentFlags.has("--no-experimental-webstorage") ? ["--no-experimental-webstorage"] : [],
     // Playwright 用例由独立浏览器运行器执行，不能被 Vitest 当作普通 spec 重复收集。
     exclude: ["e2e/**", "**/node_modules/**", "**/dist/**"],
   },
