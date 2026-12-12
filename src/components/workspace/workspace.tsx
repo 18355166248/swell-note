@@ -2171,11 +2171,9 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
     }
     const trimmed = titleDraft.trim()
     if (!isVaultNote) return
-    if (!trimmed || trimmed === note.title) {
-      setTitleDraft(note.title)
-      return
-    }
-    onRenameNote(trimmed)
+    // 重名或写入失败时不能把草稿当作已生效的文件名。成功后由 note.title 更新。
+    setTitleDraft(note.title)
+    if (trimmed && trimmed !== note.title) onRenameNote(trimmed)
   }
 
   const handleFormat = useCallback((syntax: string) => {

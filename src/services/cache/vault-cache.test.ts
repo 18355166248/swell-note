@@ -52,6 +52,15 @@ beforeEach(async () => {
 })
 
 describe("vault cache", () => {
+  it("拒绝重复 ID 的快照，不清除上一次已保存的独立正文", async () => {
+    const note = { id: "a", title: "甲", content: "原文", contentLoaded: true, preview: "", updatedAt: "刚刚", starred: false }
+    const snapshot = { activeNoteId: "a", id: "safe", label: "库", sourceKind: "webdav" as const, notes: [note], savedAt: 1 }
+    await saveVaultCache(snapshot)
+    const collision = { ...note, id: "b", content: "另一篇" }
+    await expect(saveVaultCache({ ...snapshot, notes: [collision, { ...collision, content: "覆盖" }] })).rejects.toThrow("ID 重复")
+    expect((await loadVaultCache("safe"))?.notes).toMatchObject([{ id: "a", content: "原文" }])
+  })
+
   it("立即记住连接成功的库，过期连接不能改写指针或正文", async () => {
     const snapshot = { activeNoteId: "", id: "a", label: "A", notes: [], savedAt: 1, sourceKind: "webdav" as const }
     await saveVaultCache(snapshot, { updateLastCache: false })

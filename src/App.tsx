@@ -3378,9 +3378,29 @@ function App() {
     const storageTargetPath = adapter?.getStoragePath?.(targetPath)
       ?? (isWebDavNote ? offlineWebDavTarget : targetPath)
     if (storageTargetPath === note.remotePath) return
+    const targetIdentity = normalizeVaultPathIdentity(storageTargetPath)
+    // 云端改名和移动先在本机换 ID。待删除的条目及尚未移走的原路径也不能被复用。
+    const targetOccupied = () => isWebDavNote && notesRef.current.some((candidate) =>
+      candidate.id !== note.id && (
+        candidate.id === `webdav:${storageTargetPath}`
+        || (candidate.remotePath && normalizeVaultPathIdentity(candidate.remotePath) === targetIdentity)
+        || (candidate.previousRemotePath && normalizeVaultPathIdentity(candidate.previousRemotePath) === targetIdentity)
+      ),
+    )
+    if (targetOccupied()) {
+      setVaultError(`目标目录已存在同名笔记：${filename}`)
+      return
+    }
     const { repairs: detectedRepairs, unavailableCount } = await prepareMarkdownLinkRepairs([
       { fromPath: note.remotePath, toPath: storageTargetPath },
     ])
+    // 读取链接期间列表可能发生变化，提交前再核对一次来源和目标。
+    if (!notesRef.current.some((candidate) => candidate.id === noteId)) return
+    if (targetOccupied()) {
+      setVaultError(`目标目录已存在同名笔记：${filename}`)
+      return
+    }
+    setVaultError(null)
     const affectedLinkCount = detectedRepairs.reduce((total, repair) => total + repair.changedCount, 0)
     // 相对链接修复可能涉及其他笔记正文，必须在用户看到影响范围并确认后才写入工作副本。
     const linkRepairs = detectedRepairs.length > 0 && window.confirm(

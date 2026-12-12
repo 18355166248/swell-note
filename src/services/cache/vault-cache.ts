@@ -288,11 +288,13 @@ export async function createVaultCacheId(identity: string) {
 }
 
 export async function saveVaultCache(snapshot: VaultCacheSnapshot, options: SaveVaultCacheOptions = {}) {
+  // 正文以库和笔记 ID 为键。拒绝冲突快照，避免同一事务内后写的正文覆盖前一篇。
+  const validDocumentKeys = new Set(snapshot.notes.map((note) => documentKey(snapshot.id, note.id)))
+  if (validDocumentKeys.size !== snapshot.notes.length) throw new Error("笔记 ID 重复，已保留上一次缓存")
   const database = await openDatabase()
   try {
     const transaction = database.transaction([VAULT_STORE, SETTINGS_STORE, DOCUMENT_STORE], "readwrite")
     const documentStore = transaction.objectStore(DOCUMENT_STORE)
-    const validDocumentKeys = new Set(snapshot.notes.map((note) => documentKey(snapshot.id, note.id)))
     const existingDocumentKeys = documentStore.index("cacheId").getAllKeys(snapshot.id)
     existingDocumentKeys.onsuccess = () => {
       for (const key of existingDocumentKeys.result) {
