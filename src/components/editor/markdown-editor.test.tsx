@@ -299,6 +299,43 @@ describe("MarkdownEditor", () => {
       expect(after).not.toContain("图片写入中")
       expect(after.indexOf("文字 A")).toBeLessThan(after.indexOf("![示意图](attachments/示意图.png)"))
       expect(after.indexOf("![示意图](attachments/示意图.png)")).toBeLessThan(after.indexOf("文字 B"))
+      act(() => handle.current!.undo())
+      expect(editorView().state.doc.toString()).toBe("正文")
+      act(() => handle.current!.redo())
+      expect(editorView().state.doc.toString()).toBe(after)
+    })
+
+    it("图片完成前的输入单独保留，逐次撤销和重做都没有临时提示", () => {
+      const { handle, options, view } = pasteMixedImage('<p>说明</p><img src="file:///tmp/a.png" alt="示意图">', [])
+      const insertion = handle.current!.captureAttachmentInsertion({ ownerSessionKey: "vault:A", placeholders: options?.slots })!
+      act(() => view.dispatch({ changes: { from: view.state.doc.length, insert: "追加" }, userEvent: "input.type" }))
+      insertion.place([{ markdown: "![示意图](a.png)" }])
+      const after = view.state.doc.toString()
+      expect(after).toContain("![示意图](a.png)")
+      act(() => handle.current!.undo())
+      expect(view.state.doc.toString()).toContain("追加")
+      expect(view.state.doc.toString()).not.toContain("图片写入中")
+      act(() => handle.current!.undo())
+      expect(view.state.doc.toString()).not.toContain("追加")
+      act(() => handle.current!.undo())
+      expect(view.state.doc.toString()).toBe("正文")
+      for (let i = 0; i < 3; i++) {
+        act(() => handle.current!.redo())
+        expect(view.state.doc.toString()).not.toContain("图片写入中")
+      }
+      expect(view.state.doc.toString()).toBe(after)
+    })
+
+    it("先撤销再完成上传不回填正文，主动重做时插入已完成的图片", () => {
+      const { handle, options, view } = pasteMixedImage('<p>说明</p><img src="file:///tmp/a.png" alt="示意图">', [])
+      const insertion = handle.current!.captureAttachmentInsertion({ ownerSessionKey: "vault:A", placeholders: options?.slots })!
+      act(() => handle.current!.undo())
+      const result = insertion.place([{ markdown: "![示意图](a.png)" }])
+      expect(result.dropped).toBe(1)
+      expect(view.state.doc.toString()).toBe("正文")
+      act(() => handle.current!.redo())
+      expect(view.state.doc.toString()).toContain("![示意图](a.png)")
+      expect(view.state.doc.toString()).not.toContain("图片写入中")
     })
 
     it("写失败时就地把占位换成失败说明并保留 alt，不留一句「写入中」", () => {

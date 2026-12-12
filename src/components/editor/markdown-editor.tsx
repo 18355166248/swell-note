@@ -7,8 +7,8 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffec
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown"
 import { syntaxTree, foldGutter, unfoldAll, codeFolding } from "@codemirror/language"
 import { languages } from "@codemirror/language-data"
-import { isolateHistory, undoDepth, redoDepth } from "@codemirror/commands"
-import { EditorSelection, type EditorState, type Extension, type SelectionRange } from "@codemirror/state"
+import { isolateHistory, redo, undo, undoDepth, redoDepth } from "@codemirror/commands"
+import { EditorSelection, Transaction, type EditorState, type Extension, type SelectionRange } from "@codemirror/state"
 import { Direction, EditorView, type DecorationSet, type ViewUpdate, keymap, lineNumbers } from "@codemirror/view"
 
 import { writeClipboardText } from "@/services/clipboard/clipboard-text"
@@ -267,6 +267,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     // 交回队列等重试的令牌。放 ref 而不是 state：占位随每次文档变化映射位置，
     // 存进 state 会让正文每敲一个字都重渲染整个编辑器。
     const pendingSlots = useRef<SlotRegistry>(new WeakMap())
+    const pasteHistory = useRef(new WeakMap<readonly AttachmentQueueSlotInput[], ImagePaste>())
     // ⌘/Ctrl+⇧+V 按下后置位，交给紧随其后的 paste 事件消费；keyup 时仍未消费则主动读剪贴板。
     const plainPastePendingRef = useRef(false)
     const [theme, setTheme] = useState<"dark" | "light">(() => document.documentElement.classList.contains("dark") ? "dark" : "light")
@@ -636,6 +637,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
                 return true
               }
               const range = view.state.selection.main
+              const beforePaste = view.state.doc
               const insertFrom = range.from
               let insert = ""
               // 行内片段（单个加粗词、链接等）原位插入，不拆当前段落。
@@ -670,10 +672,12 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
                   const slot = { from: base + placeholder.offset, text: placeholder.text }
                   if (!placeholdersConflict(slots, placeholder.fileIndex, slot)) slots[placeholder.fileIndex] = slot
                 }
+                const paste = { before: beforePaste, after: view.state.doc }
+                pasteHistory.current.set(slots, paste)
                 const accepted = handlers.current.onInsertFiles(imageFiles, undefined, { slots })
                 // 宿主不受理（只读、库不支持写附件）：立刻把占位还原成「无法导入」说明，
                 // 否则正文里会留下一句没有后续的「图片写入中…」。
-                if (accepted === false) restoreImagePlaceholders(view, slots)
+                if (accepted === false) restoreImagePlaceholders(view, slots, paste)
               }
               return true
             }
@@ -943,6 +947,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       // 重试**必须**用令牌里那份标记，不能照旧偏移重建：偏移描述的是当初那一刻的正文，
       // 用户在上传期间敲的字、以及上一轮就地写下的失败说明，都已经让它对不上了。
       // 令牌里的标记从第一次落笔起就留在 insertionMarks 里跟着每次变更映射位置。
+      const paste = input.placeholders ? pasteHistory.current.get(input.placeholders) : undefined
       const slotMarks: (SlotMark | null)[] = input.retrySlots
         ? input.retrySlots.map((slot) => (slot ? pendingSlots.current.get(slot) ?? null : null))
         : input.placeholders?.map((placeholder) =>
@@ -1122,6 +1127,12 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
                 slots[index] = null
                 return
               }
+              // 上传期间曾撤销再重做时，原占位的映射已经折叠，全文相同才可复用初始坐标。
+              const original = input.placeholders?.[index]
+              if (original && paste?.after.eq(currentView.state.doc)) {
+                slotMark.from = original.from
+                slotMark.to = original.from + original.text.length
+              }
               const { from, to } = slotMark
               if (!slotMark.ownsDocument() || !slotMark.doc?.eq(currentView.state.doc) || to > currentView.state.doc.length) {
                 if (placement.markdown) unplacedSnippets.push(placement.markdown)
@@ -1180,8 +1191,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
             if (changes.length > 0) {
               // 文件顺序可能与 HTML 顺序不同，CodeMirror 的变更区间必须按正文位置排序。
               changes.sort((left, right) => left.from - right.from)
-              const changeSet = currentView.state.changes(changes)
-              currentView.dispatch({ changes: changeSet, annotations: isolateHistory.of("full"), userEvent: "input.attachment" })
+              const changeSet = replaceImageSlots(currentView, changes, paste)
               // 自己替换了占位，旧 text/to 已失效；先映射前面其它图片造成的偏移，再登记新范围。
               for (const entry of retained) {
                 entry.mark.from = changeSet.mapPos(entry.mark.from, -1)
@@ -1190,6 +1200,15 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
                 entry.mark.doc = currentView.state.doc
                 insertionMarks.current.add(entry.mark)
               }
+            }
+            if (!changes.length && paste && input.placeholders && paste.before.eq(currentView.state.doc)) {
+              const replacements = input.placeholders.flatMap((slot, index) => {
+                const placement = placements[index]
+                if (!slot || !placement) return []
+                const insert = placement.markdown ?? attachmentFailurePlaceholder(slot.text, placement.reason)
+                return [{ from: slot.from, to: slot.from + slot.text.length, insert }]
+              })
+              if (replacements.length) updateUndonePaste(currentView, paste, replacements)
             }
             settled = true
             result.unplaced = aggregateSnippets(unplacedSnippets)
@@ -2038,13 +2057,69 @@ function placeholdersConflict(
   return slots.some((other) => other !== null && slot.from < other.from + other.text.length && other.from < end)
 }
 
+type ImagePaste = { before: EditorState["doc"]; after: EditorState["doc"] }
+type ImageReplacement = { from: number; to: number; insert: string }
+
+function replaceImageSlots(view: EditorView, changes: ImageReplacement[], paste?: ImagePaste) {
+  const { state } = view
+  const replacement = state.changes(changes)
+  if (!paste) {
+    // 重试替换的是已落地的失败说明，沿用普通的附件撤销行为。
+    view.dispatch({ changes: replacement, annotations: isolateHistory.of("full"), userEvent: "input.attachment" })
+    return replacement
+  }
+  const selection = state.selection.map(replacement)
+  // 只在最近一次撤销精确对应这批粘贴时合并。两个事务一次提交，外部只收到最终正文。
+  let merged = false
+  if (paste.after.eq(state.doc)) {
+    undo({ state, dispatch: (back) => {
+      if (!back.newDoc.eq(paste.before)) return
+      const complete = back.state.update({
+        changes: back.changes.invert(state.doc).compose(replacement),
+        selection,
+        userEvent: "input.paste",
+      })
+      view.dispatch([back, complete])
+      merged = true
+    } })
+  }
+  if (!merged) {
+    // 中间有其他编辑时保留其历史。只把临时文字从历史映射中移除，再独立记录真实图片。
+    const clean = state.update({
+      changes: changes.map(({ from, to }) => ({ from, to })),
+      annotations: Transaction.addToHistory.of(false),
+    })
+    const complete = clean.state.update({
+      changes: changes.map(({ from, insert }) => ({ from: clean.changes.mapPos(from, -1), insert })),
+      selection,
+      annotations: isolateHistory.of("full"),
+      userEvent: "input.attachment",
+    })
+    view.dispatch([clean, complete])
+  }
+  return replacement
+}
+
+// 用户已撤销时保持原文不动。只有下一次重做确实会恢复这批占位，才将其换成最终结果。
+function updateUndonePaste(view: EditorView, paste: ImagePaste, changes: ImageReplacement[]) {
+  const { state } = view
+  redo({ state, dispatch: (forward) => {
+    if (!forward.newDoc.eq(paste.after)) return
+    const replacement = forward.state.changes(changes)
+    const complete = state.update({
+      changes: forward.changes.compose(replacement),
+      selection: forward.newSelection.map(replacement),
+      userEvent: "input.paste",
+    })
+    undo({ state: complete.state, dispatch: (back) => view.dispatch([complete, back]) })
+  } })
+}
+
 /**
  * 宿主不受理这批文件（只读、库不支持写附件）时，把已经写进正文的「写入中…」还原成
  * 「无法导入」说明。留着「写入中」是一句不会兑现的承诺，用户会以为再等等就有图。
- *
- * 从后往前改：每处替换都会改变其后所有偏移，倒序处理才不会让还没执行的落点错位。
  */
-function restoreImagePlaceholders(view: EditorView, slots: readonly AttachmentQueueSlotInput[]) {
+function restoreImagePlaceholders(view: EditorView, slots: readonly AttachmentQueueSlotInput[], paste: ImagePaste) {
   const { doc } = view.state
   const changes: Array<{ from: number; insert: string; to: number }> = []
   for (const slot of slots) {
@@ -2055,10 +2130,7 @@ function restoreImagePlaceholders(view: EditorView, slots: readonly AttachmentQu
     changes.push({ from: slot.from, insert: "（图片无法导入：未能写入附件）", to })
   }
   if (changes.length === 0) return
-  view.dispatch({
-    changes: changes.sort((a, b) => b.from - a.from),
-    userEvent: "input.paste",
-  })
+  replaceImageSlots(view, changes, paste)
 }
 
 // 在表格末行、或紧邻其后的空行插入块时都需要边界，不能只处理文档末尾。

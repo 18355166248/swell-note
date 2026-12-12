@@ -329,6 +329,14 @@ test.describe("Markdown 源码模式", () => {
     //  占位刚插进去就被替换掉了。它在单元测试里由 captureAttachmentInsertion 的用例精确锁住。）
     expect(stored).not.toContain("图片写入中")
     expect(stored).not.toContain("file:///C:/Users/e2e")
+    const editor = page.locator(".cm-content:visible").first()
+    await editor.press("ControlOrMeta+z")
+    await expect.poll(() => readStored(page)).toBe("")
+    await editor.press("ControlOrMeta+Shift+z")
+    await expect.poll(() => readStored(page)).toBe(stored)
+    await page.reload()
+    await openNote(page, mobile)
+    expect(await readStored(page)).toBe(stored)
   })
 })
 
