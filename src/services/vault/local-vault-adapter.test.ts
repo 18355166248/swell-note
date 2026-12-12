@@ -122,7 +122,11 @@ describe("browser vault adapter", () => {
   it("重命名目录时复制全部内容并在成功后删除源目录", async () => {
     const { adapter, root } = createVault()
     await adapter.listMarkdownFiles()
-    await adapter.moveDirectory?.("docs", "归档/文档")
+    const before = await adapter.readTextFile("docs/note.md")
+    const revisions = await adapter.moveDirectory?.("docs", "归档/文档")
+    const after = await adapter.readTextFile("归档/文档/note.md")
+    expect(revisions?.get("归档/文档/note.md")).toEqual({ source: before.revision, target: after.revision })
+    expect(after.revision).not.toEqual(before.revision)
 
     await expect(adapter.listDirectories?.()).resolves.toEqual(["归档", "归档/文档"])
     await expect(adapter.readTextFile("归档/文档/note.md")).resolves.toMatchObject({ content: "# 初始内容" })

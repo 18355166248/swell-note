@@ -2,6 +2,7 @@ import { isTauri } from "@tauri-apps/api/core"
 
 import {
   VaultConflictError,
+  type DirectoryCopyRevisions,
   type VaultAdapter,
   type VaultFileEntry,
 } from "@/services/vault/vault-adapter"
@@ -144,8 +145,9 @@ export function createBrowserVaultAdapter(root: BrowserFileSystemDirectoryHandle
       const source = await getBrowserDirectoryHandle(root, path, false)
       const target = await getBrowserDirectoryHandle(root, targetPath, true)
       // File System Access API 没有通用目录重命名，先完整复制，成功后再删除源目录，失败时保留原数据。
+      const revisions: DirectoryCopyRevisions = new Map()
       try {
-        await copyBrowserDirectory(source, target)
+        await copyBrowserDirectory(source, target, targetPath, revisions)
       } catch (error) {
         const targetParent = await resolveBrowserDirectoryParent(root, targetPath)
         await targetParent.directory.removeEntry(targetParent.directoryName, { recursive: true }).catch(() => undefined)
@@ -156,6 +158,7 @@ export function createBrowserVaultAdapter(root: BrowserFileSystemDirectoryHandle
       // 复制后的目标文件拥有新句柄，重新扫描避免继续引用已经删除的源目录句柄。
       handles.clear()
       await collectBrowserMarkdownFiles(root, "", [], handles)
+      return revisions
     },
     async writeTextFile(path, content, expectedRevision) {
       const handle = handles.get(path)
@@ -405,14 +408,24 @@ async function browserDirectoryExists(root: BrowserFileSystemDirectoryHandle, pa
 async function copyBrowserDirectory(
   source: BrowserFileSystemDirectoryHandle,
   target: BrowserFileSystemDirectoryHandle,
+  targetPath: string,
+  revisions: DirectoryCopyRevisions,
 ) {
   for await (const entry of source.values()) {
     if (entry.kind === "directory") {
-      await copyBrowserDirectory(entry, await target.getDirectoryHandle(entry.name, { create: true }))
+      await copyBrowserDirectory(entry, await target.getDirectoryHandle(entry.name, { create: true }), `${targetPath}/${entry.name}`, revisions)
       continue
     }
     const targetFile = await target.getFileHandle(entry.name, { create: true })
-    await writeBrowserFile(targetFile, await entry.getFile().then((file) => file.arrayBuffer()))
+    const sourceFile = await entry.getFile()
+    await writeBrowserFile(targetFile, await sourceFile.arrayBuffer())
+    if (isVaultTextDocument(entry.name)) {
+      // 在复制时记录两端版本，重扫目录后不能把第三方修改误认成本次复制。
+      revisions.set(`${targetPath}/${entry.name}`, {
+        source: browserRevision(sourceFile),
+        target: browserRevision(await targetFile.getFile()),
+      })
+    }
   }
 }
 

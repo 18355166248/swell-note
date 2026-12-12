@@ -3752,10 +3752,12 @@ function App() {
     setIsManagingNote(true)
     setVaultError(null)
     try {
-      await adapter.moveDirectory(
-        sourceStorageDirectory,
-        targetStorageDirectory,
-      )
+      const copied = await adapter.moveDirectory(sourceStorageDirectory, targetStorageDirectory)
+      // 浏览器复制会改变修改时间。只有源版本仍一致时，才把后续写入的校验基准迁到新文件。
+      const movedRevision = (path: string, previous?: string) => {
+        const pair = copied?.get(path)
+        return pair && (!previous || previous === pair.source) ? pair.target : previous
+      }
       const plans = new Map(candidates.flatMap((note) => {
         const filename = note.remotePath?.split("/").pop()
         const target = filename
@@ -3765,6 +3767,7 @@ function App() {
           folder: target.folder,
           id: `${adapter.kind}:${target.relativePath}`,
           remotePath: target.relativePath,
+          revision: movedRevision(target.relativePath, revisionByPathRef.current.get(note.remotePath ?? "") ?? note.revision),
         }] as const] : []
       }))
       const writtenRepairs = new Map<string, { content: string; revision?: string }>()
@@ -3773,7 +3776,7 @@ function App() {
           const writeResult = await adapter.writeTextFile?.(
             repair.newPath,
             repair.content,
-            revisionByPathRef.current.get(repair.oldPath),
+            movedRevision(repair.newPath, revisionByPathRef.current.get(repair.oldPath)),
           )
           if (!writeResult) continue
           revisionByPathRef.current.delete(repair.oldPath)
@@ -3800,7 +3803,7 @@ function App() {
               revision: written.revision,
             }
           : note
-        return plan ? { ...repaired, ...plan, modifiedAt: Date.now(), updatedAt: "刚刚移动" } : repaired
+        return plan ? { ...repaired, ...plan, revision: written?.revision ?? plan.revision, modifiedAt: Date.now(), updatedAt: "刚刚移动" } : repaired
       }))
       setSaveStates((current) => {
         const next = { ...current }
@@ -3815,7 +3818,7 @@ function App() {
         const plan = plans.get(note.id)
         if (!plan || !note.remotePath) continue
         revisionByPathRef.current.delete(note.remotePath)
-        revisionByPathRef.current.set(plan.remotePath, writtenRepairs.get(note.id)?.revision ?? note.revision)
+        revisionByPathRef.current.set(plan.remotePath, writtenRepairs.get(note.id)?.revision ?? plan.revision)
         if (activeCacheMeta) void remapNoteVersions(activeCacheMeta.id, note.id, plan.id)
       }
       setVaultDirectories((current) => current.map((path) =>
