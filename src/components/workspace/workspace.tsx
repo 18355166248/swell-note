@@ -1460,7 +1460,7 @@ function NoteListPanel({
             value={query}
           />
         </div>
-        <Button aria-label="全局搜索（⌘⇧K）" onClick={onOpenGlobalSearch} size="icon" title="全局搜索（⌘⇧K）" variant="ghost">
+        <Button aria-label="全局搜索（⌘/Ctrl+K）" onClick={onOpenGlobalSearch} size="icon" title="全局搜索（⌘/Ctrl+K）" variant="ghost">
           <Globe />
         </Button>
       </div>

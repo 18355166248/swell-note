@@ -738,21 +738,25 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           // 派发，剪贴板里现成的 text/plain 就白白浪费，还得额外申请读取权限。改为只留一个
           // 一次性标记，由下面的 paste 处理器取用 event.clipboardData；没有 paste 事件的
           // 平台（macOS 的 ⌘⇧V 不是粘贴命令）由 keyup 兜底主动读取。
-          // 判断放在 altKey 之前：⌥⇧⌘V 是 macOS 原生的同义快捷键。其余组合键仍要求无 alt。
+          // 判断放在 altKey 之前：⌥⇧⌘V 是 macOS 原生的同义快捷键。
           if (key === "v" && event.shiftKey) {
             if (view.state.readOnly) return false
             plainPastePendingRef.current = true
             return false
           }
-          if (event.altKey) return false
-          if (key === "s") {
+          if (!event.altKey && key === "s") {
             // 文档变化已实时进入本地工作副本；拦截浏览器“保存网页”即可避免误操作。
             event.preventDefault()
             return true
           }
           if (view.state.readOnly) return false
-          if (key === "k" && !event.shiftKey) {
+          // 桌面端把 ⌘/Ctrl+K 留给全局搜索。按住 Option 时 key 可能变成符号，兼看物理键。
+          const linkShortcut = control.getSettings().platform === "mobile"
+            ? !event.altKey && key === "k"
+            : event.altKey && (key === "k" || event.code === "KeyK")
+          if (linkShortcut && !event.shiftKey) {
             event.preventDefault()
+            if (event.repeat) return true
             // 光标没有选区、正落在已有链接文字里时改地址，而不是在原文字中间插一段新链接。
             if (focusExistingLinkUrl(view)) return true
             // 选中文字则作为链接文案，否则用占位文案；两种情况都把 https:// 选中，方便直接粘地址。
@@ -768,7 +772,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
             view.focus()
             return true
           }
-          if (key !== "b" && key !== "i") return false
+          if (event.altKey || (key !== "b" && key !== "i")) return false
           event.preventDefault()
           return toggleInlineMark(view, key === "b" ? "strong" : "emphasis", key === "b" ? "加粗文字" : "斜体文字")
         },

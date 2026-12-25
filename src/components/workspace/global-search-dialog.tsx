@@ -46,6 +46,7 @@ export function GlobalSearchDialog({ cacheId, notes, onOpenChange, onSelectNote,
   const listRef = useRef<HTMLUListElement>(null)
   const resultsRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const returnFocusRef = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
     if (!open) return
@@ -157,6 +158,8 @@ export function GlobalSearchDialog({ cacheId, notes, onOpenChange, onSelectNote,
   }, [activeIndex, visibleCount, normalizedQuery, matches])
 
   const selectResult = (note: Note) => {
+    // 选中结果后由目标笔记接管焦点，避免把光标拉回上一页。
+    returnFocusRef.current = null
     onOpenChange(false)
     onSelectNote(note, parsedQuery.query || parsedQuery.bodyTerms[0] || parsedQuery.titleTerms[0] || "")
   }
@@ -204,6 +207,18 @@ export function GlobalSearchDialog({ cacheId, notes, onOpenChange, onSelectNote,
     <Dialog onOpenChange={onOpenChange} open={open}>
       <DialogContent
         className="global-search-dialog"
+        onOpenAutoFocus={() => {
+          // 快捷键打开时没有 DialogTrigger，取消搜索后要回到原来的编辑位置。
+          const active = document.activeElement
+          returnFocusRef.current = placement === "center" && active instanceof HTMLElement ? active : null
+        }}
+        onCloseAutoFocus={(event) => {
+          const target = returnFocusRef.current
+          returnFocusRef.current = null
+          if (!target?.isConnected) return
+          event.preventDefault()
+          target.focus({ preventScroll: true })
+        }}
         onKeyDown={(event) => {
           // 候选词确认的回车只交给输入法，不能打开笔记；按钮上的回车保留其原生语义。
           if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229 || event.target !== inputRef.current) return

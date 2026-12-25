@@ -127,7 +127,7 @@ export function FormattingToolbar({ canUndo = true, canRedo = true, editingTable
         <>
           <FormatButton active={Boolean(formatState?.code)} icon={inlineCode.icon} label={inlineCode.label} onClick={() => onFormat(inlineCode.syntax)} />
           <FormatButton disabled={editingTable} icon={code.icon} label={code.label} onClick={() => onFormat(code.syntax)} />
-          <FormatButton icon={link.icon} label={`${link.label}（⌘/Ctrl+K）`} onClick={() => onFormat(link.syntax)} />
+          <FormatButton icon={link.icon} label={`${link.label}（⌘⌥K / Ctrl+Alt+K）`} onClick={() => onFormat(link.syntax)} />
           <span className="toolbar-divider" />
           <TableInsertButton disabled={editingTable} icon={table.icon} label={table.label} onInsert={(rows, cols) => onFormat(buildTableTemplate(rows, cols))} />
           <FormatButton disabled={editingTable} icon={rule.icon} label={rule.label} onClick={() => onFormat(rule.syntax)} />

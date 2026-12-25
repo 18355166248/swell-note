@@ -628,9 +628,7 @@ export function detectInlineMarksInText(text: string, from: number, to: number):
   }
 }
 
-// Cmd+K 在空光标（没有选区）落在已有链接文字里时，此前会在光标处硬插一段新的
-// [链接文字](https://)，把原链接的文字从中间劈开，拼出一段嵌套错乱的 Markdown。
-// 这里改成直接把已有链接的 URL 部分选中，方便就地改地址；有选区时维持原来的包裹行为不变。
+// 光标在链接文字内时直接选中 URL，避免插入嵌套链接。有选区时仍交给调用方包裹文字。
 export function focusExistingLinkUrl(view: EditorView): boolean {
   const { state } = view
   const selection = state.selection.main

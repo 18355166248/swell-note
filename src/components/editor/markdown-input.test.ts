@@ -609,8 +609,7 @@ describe("toggleInlineMark 标题边界（复核 P2）", () => {
   })
 })
 
-// Cmd+K 在光标（无选区）落在已有链接文字里时，此前会在原文字中间插一段新链接，
-// 拼出嵌套错乱的 Markdown；现在改成直接选中已有链接的 URL 方便就地改地址。
+// 光标在已有链接文字里时，链接快捷键只选中 URL，避免插入嵌套链接。
 describe("focusExistingLinkUrl", () => {
   it("selects the URL when the empty cursor sits inside an existing link's label", () => {
     const doc = "这是 [已有链接](https://example.com) 结尾"

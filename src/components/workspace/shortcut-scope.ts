@@ -43,7 +43,7 @@ export function registerDesktopShortcuts(options: {
   onOpenSearch: () => void
 }) {
   const handleDesktopShortcut = (event: KeyboardEvent) => {
-    // 正文已处理的链接快捷键不能再触发全局搜索；组合输入也不执行工作区动作。
+    // 不打断输入法候选词，也不重复处理已经消费的按键。
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return
     if (event.repeat || event.altKey) return
     const action = noteShortcut(event)
@@ -62,7 +62,6 @@ export function registerDesktopShortcuts(options: {
     if (hasOpenModal()) return
     const key = event.key.toLocaleLowerCase()
     if (key === "k") {
-      if (!event.shiftKey && isTextEntryElement(event.target instanceof Element ? event.target : null)) return
       event.preventDefault()
       options.onOpenSearch()
       return
@@ -77,10 +76,9 @@ export function registerDesktopShortcuts(options: {
       options.onRefreshVault()
     }
   }
-  // 桌面端高频动作统一由工作区分发，避免输入框和编辑器各自重复注册全局快捷键。
-  // CodeMirror 默认把 Mod+Shift+K 绑定为删行；全局搜索专用组合先在捕获阶段接管，避免修改正文。
+  // 正文和输入框内也能搜索。保留原来的 Shift 组合，并在 CodeMirror 执行删行前接管。
   const captureSearchShortcut = (event: KeyboardEvent) => {
-    if (event.shiftKey && event.key.toLocaleLowerCase() === "k") handleDesktopShortcut(event)
+    if (event.key.toLocaleLowerCase() === "k") handleDesktopShortcut(event)
   }
   document.addEventListener("keydown", captureSearchShortcut, true)
   document.addEventListener("keydown", handleDesktopShortcut)

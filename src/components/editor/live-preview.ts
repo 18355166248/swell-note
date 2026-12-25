@@ -469,7 +469,7 @@ export class MarkdownImageWidget extends WidgetType {
 
 // 拖选（含触摸端长按选词）一旦让标记跟着选区显隐，行高行宽会实时变化，拖动中的选区落点、
 // 贴着选区的操作条都会跟着跳，鼠标选区还会出现对不上可见文字的残影。
-// 非空选区因此统一保持渲染态，只有光标本身停留（空选区）的位置才参与还原判断。
+// 普通拖选保持渲染态，链接命令选中的地址单独处理。
 function collectCursorPositions(state: EditorState) {
   const positions: number[] = []
   for (const range of state.selection.ranges) {
@@ -486,10 +486,16 @@ function collectCursorLines(state: EditorState) {
   return lines
 }
 
-// 光标在同一句内移动现在也可能改变行内标记的显隐，签名从「光标行集合」收窄为光标位置本身。
-// 位置数量极少（通常只有一个），比较代价可以忽略；重算范围仍被可见区加缓冲限制住。
+// 链接命令会精确选中 URL。若仍隐藏这段源码，浏览器会把输入追加到链接后面。
+function selectedLinkUrlStart(state: EditorState) {
+  const range = state.selection.main
+  if (state.readOnly || range.empty) return
+  const node = syntaxTree(state).resolveInner(range.from, 1)
+  if (node.name === "URL" && node.parent?.name === "Link" && node.from === range.from && node.to === range.to) return node.from
+}
+
 function cursorPositionsKey(state: EditorState) {
-  return collectCursorPositions(state).join(",")
+  return `${collectCursorPositions(state).join(",")}:${selectedLinkUrlStart(state) ?? ""}`
 }
 
 function cursorLineChecker(state: EditorState) {
@@ -1028,6 +1034,7 @@ export function mergeDecorationRanges(ranges: readonly DocRange[], buffer: numbe
 }
 
 function buildLivePreviewDecorations(view: EditorView, forcedRanges?: readonly DocRange[]): DecorationSet {
+  const selectedUrlStart = selectedLinkUrlStart(view.state)
   const isCursorActive = cursorLineChecker(view.state)
   const isCursorTouching = cursorRangeChecker(view.state)
   const isMarkTouched = cursorMarkChecker(view.state)
@@ -1290,7 +1297,7 @@ function buildLivePreviewDecorations(view: EditorView, forcedRanges?: readonly D
                 class: "cm-md-link-actionable",
               }).range(actionFrom, actionTo))
             }
-            if (touching) break
+            if (touching || (url && url.from === selectedUrlStart)) break
             if (node.name === "Autolink") {
               hideMarkChildren(node.node, touching, "LinkMark")
               break
@@ -1381,8 +1388,7 @@ const markdownLivePreviewPlugin = ViewPlugin.fromClass(
       const readOnlyChanged = update.startState.readOnly !== update.state.readOnly
       const optionsChanged = update.startState.facet(livePreviewOptions) !== update.state.facet(livePreviewOptions)
       if (!update.docChanged && !update.viewportChanged && !update.selectionSet && !parsed && !readOnlyChanged && !optionsChanged) return
-      // 文档没变、视口也没动时先比对光标位置签名：装饰只依赖光标落点（块级看行、行内看相交），
-      // 位置没变结果就不会变，直接沿用上一次的结果。
+      // 只在光标位置或选中的链接地址变化时重算，普通拖选沿用上一次的结果。
       if (!update.docChanged && !update.viewportChanged && !parsed && !readOnlyChanged && !optionsChanged) {
         const nextCursorKey = cursorPositionsKey(update.state)
         if (nextCursorKey === this.cursorKey) return

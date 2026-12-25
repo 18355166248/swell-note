@@ -64,32 +64,42 @@ describe("hasOpenModal", () => {
   })
 })
 
-describe("desktop shortcut ownership", () => {
-  it("keeps editor link handling separate and captures global search before editor deletion", () => {
+describe("桌面全局搜索", () => {
+  it("正文和输入框中的搜索快捷键先于编辑器处理，每次只打开一次搜索", () => {
     const original = window.matchMedia
     window.matchMedia = vi.fn().mockReturnValue({ matches: false })
     const onOpenSearch = vi.fn()
     const dispose = registerDesktopShortcuts({ canCreateNote: true, isCreatingNote: false, isRefreshingVault: false, onCreateNote: vi.fn(), onRefreshVault: vi.fn(), onOpenSearch })
     const editor = document.createElement("div")
     editor.setAttribute("contenteditable", "true")
-    document.body.append(editor)
-    const insertLink = vi.fn(), deleteLine = vi.fn()
+    const input = document.createElement("input")
+    document.body.append(editor, input)
+    const press = (target: HTMLElement, options: KeyboardEventInit) => {
+      const event = new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true, ...options })
+      target.dispatchEvent(event)
+      return event.defaultPrevented
+    }
+    const edit = vi.fn()
     editor.addEventListener("keydown", (event) => {
-      if (event.defaultPrevented) return
-      if (event.shiftKey) deleteLine()
-      else { insertLink(); event.preventDefault() }
+      if (!event.defaultPrevented) edit()
     })
     try {
-      editor.dispatchEvent(new KeyboardEvent("keydown", { key: "k", metaKey: true, bubbles: true, cancelable: true }))
-      expect(insertLink).toHaveBeenCalledOnce()
-      expect(onOpenSearch).not.toHaveBeenCalled()
-      editor.dispatchEvent(new KeyboardEvent("keydown", { key: "K", metaKey: true, shiftKey: true, bubbles: true, cancelable: true }))
-      expect(onOpenSearch).toHaveBeenCalledOnce()
-      expect(deleteLine).not.toHaveBeenCalled()
-      editor.dispatchEvent(new KeyboardEvent("keydown", { key: "K", metaKey: true, shiftKey: true, isComposing: true, bubbles: true, cancelable: true }))
-      expect(onOpenSearch).toHaveBeenCalledOnce()
+      expect(press(editor, {})).toBe(true)
+      expect(press(editor, { metaKey: false, ctrlKey: true })).toBe(true)
+      expect(press(editor, { key: "K", shiftKey: true })).toBe(true)
+      expect(edit).not.toHaveBeenCalled()
+      expect(press(input, {})).toBe(true)
+      expect(onOpenSearch).toHaveBeenCalledTimes(4)
+
+      expect(press(editor, { altKey: true })).toBe(false)
+      expect(press(editor, { isComposing: true })).toBe(false)
+      expect(press(editor, { repeat: true })).toBe(false)
+      input.dataset.slot = "dialog-content"
+      expect(press(input, {})).toBe(false)
+      expect(onOpenSearch).toHaveBeenCalledTimes(4)
     } finally {
-      dispose(); window.matchMedia = original
+      dispose()
+      window.matchMedia = original
     }
   })
 })

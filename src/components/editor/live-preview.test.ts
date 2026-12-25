@@ -1184,6 +1184,21 @@ describe("markdown live preview links", () => {
     expect(hidden).toContainEqual({ from: start + "[文档".length, to: linkDoc.indexOf(")", start) + 1 })
   })
 
+  it("只在精确选中链接地址时显示 URL，切回文字选区后继续隐藏", async () => {
+    const content = "[文档](https://example.com)"
+    const view = createView({ anchor: 1, head: 3 }, content)
+    try {
+      await settle()
+      expect(view.contentDOM.textContent).toBe("文档")
+      view.dispatch({ selection: { anchor: content.indexOf("https"), head: content.length - 1 } })
+      expect(view.contentDOM.textContent).toBe(content)
+      view.dispatch({ selection: { anchor: 1, head: 3 } })
+      expect(view.contentDOM.textContent).toBe("文档")
+    } finally {
+      view.destroy()
+    }
+  })
+
   it("renders wiki links with and without aliases", async () => {
     const view = createView({ anchor: 0 }, linkDoc)
     const { hidden, marks } = collect(await settleInlineDecorations(view))
