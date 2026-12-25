@@ -57,6 +57,7 @@ export type MarkdownEditorHandle = {
   configureFind: (config: EditorSearchConfig) => void
   endFind: () => void
   commitDrafts: () => boolean
+  snapshotMarkdown: () => string | undefined
   foldChapter: () => boolean
   unfoldChapters: () => void
   insertTemplate: (body: string) => boolean
@@ -1368,6 +1369,13 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       },
       inspectFind(query) {
         return inspectFindInView(controlRef.current?.getView(), query)
+      },
+      snapshotMarkdown() {
+        const view = controlRef.current?.getView()
+        if (!view || view.composing) return undefined
+        // 表格草稿提交后直接取新文档，避免读到上一次渲染的正文。
+        commitLocalDrafts(view)
+        return view.state.doc.toString()
       },
       commitDrafts() {
         const view = controlRef.current?.getView()

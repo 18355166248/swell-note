@@ -1,4 +1,6 @@
 import { NoteDeliveryDialog } from "./note-delivery-dialog"
+import { invoke, isTauri } from "@tauri-apps/api/core"
+import { writeClipboardText } from "@/services/clipboard/clipboard-text"
 import { NoteOfflineDialog } from "./note-offline-dialog"
 import { useLocation, useNavigate, useNavigationType } from "react-router-dom"
 import { createContext, useContext, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react"
@@ -2018,6 +2020,39 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
     && formatContextRef.current === formatContext && formatContext.editable, [formatContext])
   const viewAction = getNoteViewModeAction(noteViewMode)
   const [deliveryOpen, setDeliveryOpen] = useState(false)
+  const [pathNotice, setPathNotice] = useState<{ message: string; path?: string } | null>(null)
+  const exportRequest = useRef(0)
+  useLayoutEffect(() => {
+    setPathNotice(null)
+    // 切换笔记或再次导出后，旧请求不能覆盖剪贴板。
+    return () => { exportRequest.current++ }
+  }, [assetScope, active])
+  useEffect(() => {
+    if (!pathNotice || pathNotice.path) return
+    const timer = window.setTimeout(() => setPathNotice(null), 3500)
+    return () => window.clearTimeout(timer)
+  }, [pathNotice])
+  const canExportPath = isTauri() && !/Android|iPhone|iPad|iPod/i.test(navigator.userAgent)
+    && !isSpecialPreview && note.contentLoaded
+  const exportPath = async () => {
+    const request = ++exportRequest.current
+    const content = editorReadOnly ? note.content : editorRef.current?.snapshotMarkdown()
+    if (content === undefined) {
+      setPathNotice({ message: "请等待编辑器加载或完成输入后重试" })
+      return
+    }
+    const stillHere = () => exportRequest.current === request
+    try {
+      const path = await invoke<string>("export_markdown_snapshot", { content })
+      if (!stillHere()) return
+      const copied = await writeClipboardText(path, "text")
+      if (stillHere()) setPathNotice(copied
+        ? { message: "已复制 Markdown 临时文件路径，仅含正文" }
+        : { message: "已导出，请手动复制路径", path })
+    } catch (error) {
+      if (stillHere()) setPathNotice({ message: `导出失败，${String(error)}` })
+    }
+  }
   const [offlineOpen, setOfflineOpen] = useState(false)
   const [focusMode, setFocusMode] = useState(false)
   // 锁定用于阅读，暂时呈现渲染正文；解锁仍恢复用户原来的源码编辑偏好。
@@ -2589,6 +2624,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
               {note.remotePath && isExcalidraw ? (
                 <DropdownMenuItem onClick={onOpenSourceFile}>打开 / 下载 Excalidraw 原始文件</DropdownMenuItem>
               ) : null}
+              {canExportPath && <DropdownMenuItem onSelect={exportPath}>导出并复制路径</DropdownMenuItem>}
               <DropdownMenuItem onClick={onExportNote}>导出笔记与附件包</DropdownMenuItem>
               {batches.length > 0 && <DropdownMenuItem onSelect={() => openAttachmentHistory(moreActionsRef.current)}>附件记录</DropdownMenuItem>}
               {note.source === "webdav" && !isSpecialPreview ? <DropdownMenuItem onClick={() => { if (isSpecialPreview || fileReadOnly || editorRef.current?.commitDrafts()) setOfflineOpen(true) }}>准备当前笔记离线附件</DropdownMenuItem> : null}
@@ -2764,6 +2800,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
           onViewModeChange={onNoteViewModeChange}
           onToggleStar={() => onUpdateNote({ starred: !note.starred })}
           onExport={onExportNote}
+          onExportPath={canExportPath ? exportPath : undefined}
           onHistory={() => {
             // 源文件只读时不提交写入草稿；历史和交付仍应可访问。
             if (isSpecialPreview || fileReadOnly || editorRef.current?.commitDrafts()) setHistoryDialogOpen(true)
@@ -2977,6 +3014,13 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
           ) : <p className="text-sm text-muted-foreground">暂无附件记录</p>}
         </DialogContent>
       </Dialog>
+      {pathNotice && <div role="status" className="fixed bottom-12 left-1/2 z-50 max-w-[90vw] -translate-x-1/2 rounded-lg border bg-popover px-4 py-3 text-sm text-popover-foreground shadow-md">
+        {pathNotice.message}
+        {pathNotice.path && <>
+          <button type="button" className="ml-3 underline" onClick={() => setPathNotice(null)}>关闭</button>
+          <input aria-label="导出路径" className="mt-2 block w-full min-w-[40vw] select-text" readOnly value={pathNotice.path} onFocus={(event) => event.target.select()} />
+        </>}
+      </div>}
       <NoteDeliveryDialog open={deliveryOpen} onOpenChange={setDeliveryOpen} content={note.content} title={note.title} documentKey={assetScope} readAsset={onResolveAsset} />
       <NoteOfflineDialog open={offlineOpen} onOpenChange={setOfflineOpen} content={note.content} documentKey={assetScope} readAsset={onResolveAsset} />
       <NoteVersionHistoryDialog

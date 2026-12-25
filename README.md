@@ -44,6 +44,7 @@
 - 笔记详情可编辑 frontmatter 标签，现有目录/标签筛选与全文索引随正文更新
 - 整库 ZIP 备份在下载前核对笔记正文与引用附件；缺失内容时停止导出并显示清单。ZIP 不包含仅保存在本机的版本历史
 - 当前目录支持批量导入标准 `.md` 文件并自动处理重名；单篇笔记可在 Web 或原生端导出 Markdown
+- 桌面端在「更多操作」或正文右键菜单选择「导出并复制路径」，可把当前 Markdown 正文的绝对路径粘给同机 Agent。每次导出都会在系统临时目录生成独立快照，不包含附件，也不会随笔记更新。临时文件可能被系统清理，敏感内容用完后请手动删除。
 - Tauri 原生 HTTP 接入，WebDAV 在 macOS、Windows、Android、iOS 中不依赖 WebView CORS
 - Android Studio 与 Xcode 工程；已通过 arm64 Android 调试 APK 和 iOS arm64 模拟器包构建
 - GitHub Actions 自动构建 macOS DMG、Windows MSI/NSIS、Android APK/AAB 与 iOS 包，并在版本标签发布 Release

@@ -8,6 +8,23 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager};
 
+// 本地库和云端工作副本统一导出当前正文。只在临时目录新建文件，
+// 不接收前端路径，避免覆盖原笔记或上一次交给 Agent 的快照。
+#[tauri::command]
+fn export_markdown_snapshot(content: String) -> Result<PathBuf, String> {
+    use std::io::Write;
+
+    let mut file = tempfile::Builder::new()
+        .prefix("swell-note-")
+        .suffix(".md")
+        .tempfile()
+        .map_err(|error| error.to_string())?;
+    file.write_all(content.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let (_, path) = file.keep().map_err(|error| error.to_string())?;
+    Ok(path)
+}
+
 #[derive(Default)]
 struct ExitSaveState(AtomicBool);
 
@@ -600,6 +617,7 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
+            export_markdown_snapshot,
             read_clipboard_content,
             credential_store_status,
             save_webdav_password,
@@ -634,6 +652,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn markdown_snapshots_are_independent_and_readable() {
+        let first = export_markdown_snapshot("中文\n# 正文".into()).unwrap();
+        let second = export_markdown_snapshot(String::new()).unwrap();
+        assert!(first.is_absolute() && first.extension().unwrap() == "md");
+        assert_ne!(first, second);
+        assert_eq!(fs::read_to_string(&first).unwrap(), "中文\n# 正文");
+        assert_eq!(fs::read_to_string(&second).unwrap(), "");
+        fs::remove_file(first).unwrap();
+        fs::remove_file(second).unwrap();
+    }
 
     #[cfg(target_os = "macos")]
     const ONE_PIXEL_PNG_BASE64: &str =

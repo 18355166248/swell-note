@@ -22,6 +22,7 @@ type Props = {
   onViewModeChange: (mode: NoteViewMode) => void
   onToggleStar: () => void
   onExport: () => void
+  onExportPath?: () => void
   onHistory: () => void
 }
 
@@ -113,6 +114,7 @@ export function DocumentContextMenu(props: Props) {
           {viewAction.nextMode === "unified" ? <PencilLine /> : <LockKeyhole />}{viewAction.label}
         </ContextMenuItem>
         <ContextMenuItem onSelect={props.onToggleStar}><Star />{props.starred ? "取消收藏" : "收藏笔记"}</ContextMenuItem>
+        {props.onExportPath && <ContextMenuItem onSelect={props.onExportPath}><Copy />导出并复制路径</ContextMenuItem>}
         <ContextMenuItem onSelect={props.onExport}><Download />导出笔记与附件包</ContextMenuItem>
         <ContextMenuItem disabled={!props.canHistory} onSelect={props.onHistory}><History />本地版本历史</ContextMenuItem>
         </>}

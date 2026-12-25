@@ -4048,6 +4048,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "tempfile",
  "windows-native-keyring-store",
  "zbus-secret-service-keyring-store",
 ]
