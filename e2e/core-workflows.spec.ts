@@ -3,9 +3,9 @@ import { expect, test, type Page } from "@playwright/test"
 import { lockUnifiedCanvas, useUnifiedCanvas } from "./note-view-mode"
 import { createVaultBackup } from "../src/services/backup/vault-backup"
 
-async function seedCachedVault(page: Page, tags: string[] = [], directories = ["测试"]) {
+async function seedCachedVault(page: Page, tags: string[] = [], directories = ["测试"], linked = false) {
   await page.goto("/#/notes")
-  await page.evaluate(async ({ tags, directories }) => {
+  await page.evaluate(async ({ tags, directories, linked }) => {
     const cacheId = "e2e-vault"
     const tagFrontmatter = tags.length ? `---\ntags: [${tags.join(", ")}]\n---\n\n` : ""
     const noteA = {
@@ -64,7 +64,8 @@ async function seedCachedVault(page: Page, tags: string[] = [], directories = ["
     })
     transaction.objectStore("settings").put({ key: "last-cache", value: cacheId })
     for (const [note, body] of [[noteA, "# 第一篇\n\n正文 A"], [noteB, "# 第二篇\n\n正文 B"]] as const) {
-      const content = `${tagFrontmatter}${body}`
+      const link = note === noteA ? "[引用 B](第二篇.md)" : "[引用 A](第一篇.md)"
+      const content = `${tagFrontmatter}${body}${linked ? "\n\n" + link : ""}`
       transaction.objectStore("documents").put({
         baseContent: content,
         cacheId,
@@ -82,8 +83,26 @@ async function seedCachedVault(page: Page, tags: string[] = [], directories = ["
       transaction.onerror = () => reject(transaction.error)
     })
     database.close()
-  }, { tags, directories })
+  }, { tags, directories, linked })
   await page.reload()
+}
+
+async function readCachedMarkdown(page: Page, path: string) {
+  return page.evaluate(async (path) => {
+    const request = indexedDB.open("swell-note-vault-cache", 3)
+    const database = await new Promise<IDBDatabase>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    const transaction = database.transaction("documents", "readonly")
+    const documentRequest = transaction.objectStore("documents").get(`e2e-vault\u0000webdav:${path}`)
+    const content = await new Promise<string>((resolve, reject) => {
+      documentRequest.onsuccess = () => resolve(documentRequest.result?.content ?? "")
+      documentRequest.onerror = () => reject(documentRequest.error)
+    })
+    database.close()
+    return content
+  }, path)
 }
 
 test.describe("核心笔记流程", () => {
@@ -170,21 +189,7 @@ test.describe("核心笔记流程", () => {
     await page.getByRole("button", { name: "保存标签" }).click()
     await expect(workspace.getByLabel("笔记标签").getByText("#工作")).toBeVisible()
     await expect(workspace.getByLabel("笔记标签").getByText("#待办")).toBeVisible()
-    const readCachedContent = async () => page.evaluate(async () => {
-      const request = indexedDB.open("swell-note-vault-cache", 3)
-      const database = await new Promise<IDBDatabase>((resolve, reject) => {
-        request.onsuccess = () => resolve(request.result)
-        request.onerror = () => reject(request.error)
-      })
-      const transaction = database.transaction("documents", "readonly")
-      const documentRequest = transaction.objectStore("documents").get("e2e-vault\u0000webdav:/Swell/测试/第一篇.md")
-      const content = await new Promise<string>((resolve, reject) => {
-        documentRequest.onsuccess = () => resolve(documentRequest.result?.content ?? "")
-        documentRequest.onerror = () => reject(documentRequest.error)
-      })
-      database.close()
-      return content
-    })
+    const readCachedContent = () => readCachedMarkdown(page, "/Swell/测试/第一篇.md")
     await expect.poll(readCachedContent).toContain('tags: ["工作", "待办"]')
     await page.reload()
     await expect(workspace.getByLabel("笔记标签").getByText("#工作")).toBeVisible()
@@ -248,6 +253,56 @@ test.describe("核心笔记流程", () => {
       return raw ? (JSON.parse(raw) as { noteViewMode?: string }).noteViewMode ?? null : null
     })
     expect(storedViewMode).toBe("locked")
+  })
+
+  test("移动前预览相对链接，Esc 取消后可再次确认修复", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-chrome")
+    await seedCachedVault(page, [], ["测试", "工作"], true)
+    const workspace = page.locator(".desktop-workspace:visible")
+    const row = workspace.locator(".note-list-row").filter({ hasText: "第二篇" })
+    await row.click()
+    await expect(workspace.getByRole("article").getByText("正文 B")).toBeVisible()
+    const original = page.url()
+    const preview = page.getByRole("dialog", { name: "是否一并修复相对链接？" })
+    const move = async () => {
+      await row.click({ button: "right" })
+      await page.getByRole("menuitem", { name: "移动到文件夹" }).hover()
+      await page.getByRole("menuitem", { name: "工作", exact: true }).click()
+      await expect(preview).toBeVisible()
+    }
+    await move()
+    await expect(preview).toContainText("2 篇笔记中的 2 个链接")
+    await expect(preview.getByRole("listitem")).toHaveCount(2)
+    await expect(preview).toContainText("/Swell/测试/第一篇.md")
+    await page.keyboard.press("Escape")
+    await expect(preview).toHaveCount(0)
+    await expect(page).toHaveURL(original)
+    await move()
+    const target = await preview.getByText(/^新路径：/).textContent()
+    await preview.getByRole("button", { name: "移动并修复" }).press("Enter")
+    await expect(preview).toHaveCount(0)
+    await expect(page).toHaveURL(/%E5%B7%A5%E4%BD%9C%2F/)
+    await expect(workspace.getByRole("article").getByText("引用 A")).toBeVisible()
+    await expect.poll(() => readCachedMarkdown(page, "/Swell/测试/第一篇.md")).toContain(encodeURIComponent("工作") + "/")
+    await expect.poll(() => readCachedMarkdown(page, target!.slice("新路径：".length))).toContain(encodeURIComponent("测试") + "/")
+  })
+
+  test("移动端可查看受影响笔记并选择仅移动", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "mobile-chrome")
+    await seedCachedVault(page, [], ["测试"], true)
+    const workspace = page.locator(".mobile-workspace:visible")
+    await workspace.getByText("测试", { exact: true }).first().click()
+    await workspace.locator(".mobile-edge-swipe-current .note-list-row").filter({ hasText: "第一篇" }).click({ delay: 650 })
+    const sheet = page.getByRole("dialog")
+    await sheet.getByRole("button", { name: "移动到文件夹" }).click()
+    await sheet.getByRole("button", { name: "根目录" }).click()
+    const preview = page.getByRole("dialog", { name: "是否一并修复相对链接？" })
+    await expect(preview.getByRole("listitem")).toHaveCount(2)
+    const target = await preview.getByText(/^新路径：/).textContent()
+    await preview.getByRole("button", { name: "仅移动" }).tap()
+    await expect.poll(() => readCachedMarkdown(page, target!.slice("新路径：".length))).toContain("[引用 B](第二篇.md)")
+    await expect(preview).toHaveCount(0)
+    await expect(workspace.locator(".mobile-edge-swipe-current .note-list-row").filter({ hasText: "第一篇" })).toHaveCount(0)
   })
 
   test("桌面移动菜单支持路径搜索和键盘选择，移动后保留当前正文", async ({ page }, testInfo) => {

@@ -24,6 +24,7 @@ import {
 } from "@/components/routes/app-pages"
 import { WebDavSettingsForm } from "@/components/settings/webdav-settings-form"
 import { QuickWebDavConnectDialog } from "@/components/settings/quick-webdav-connect-dialog"
+import { useLinkRepairDialog } from "@/components/workspace/link-repair-dialog"
 import { FolderOrderConflictDialog } from "@/components/workspace/folder-order-conflict-dialog"
 import { hasSavedWebDavConfig, loadWebDavConfig, type WebDavConfig } from "@/lib/webdav-config"
 import { getNoteReturnRoute, getNotesListRoute } from "@/lib/note-routes"
@@ -3282,7 +3283,11 @@ function App() {
     }
   }
 
-  const prepareMarkdownLinkRepairs = async (moves: MarkdownPathMove[]) => {
+  const { confirmRepairs, repairDialog } = useLinkRepairDialog(activeCacheMeta?.id, vaultSession, location.key)
+  const prepareMarkdownLinkRepairs = async (move: MarkdownPathMove, action: "移动" | "重命名") => {
+    const moves = [move]
+    const isCurrent = () => activeCacheIdRef.current === (activeCacheMeta?.id ?? null)
+      && assetResolverContextRef.current.vaultSession === vaultSession
     const currentNotes = notesRef.current.filter((note) =>
       note.pendingOperation !== "delete" && note.remotePath && /\.md$/i.test(note.remotePath),
     )
@@ -3330,7 +3335,26 @@ function App() {
         })
       }
     }
-    return { repairs, unavailableCount }
+    if (!isCurrent()) return null
+    if (!repairs.length) return { linkRepairs: repairs, unavailableCount }
+
+    const choice = await confirmRepairs({ action, move, repairs, unavailableCount })
+    if (choice === "cancel" || !isCurrent()) return null
+    if (choice === "skip") return { linkRepairs: [], unavailableCount }
+
+    // 自定义弹窗不会暂停后台同步；确认后不能用预览时的正文覆盖更新。
+    const latest = new Map(notesRef.current.map((note) => [note.id, note]))
+    const affected = new Set(repairs.map((repair) => repair.noteId))
+    if (currentNotes.some((note) => {
+      if (!affected.has(note.id)) return false
+      const current = latest.get(note.id)
+      return !current || current.pendingOperation === "delete" || current.remotePath !== note.remotePath
+        || current.revision !== note.revision || current.content !== note.content
+    })) {
+      setVaultError("受影响的笔记已变化，请重新操作以检查链接")
+      return null
+    }
+    return { linkRepairs: repairs, unavailableCount }
   }
 
   const applyWebDavLinkRepairs = (
@@ -3389,15 +3413,12 @@ function App() {
     const storageTargetPath = adapter?.getStoragePath?.(targetPath)
       ?? (isWebDavNote ? offlineWebDavTarget : targetPath)
     if (storageTargetPath === note.remotePath) return
-    const { repairs: detectedRepairs, unavailableCount } = await prepareMarkdownLinkRepairs([
+    const prepared = await prepareMarkdownLinkRepairs(
       { fromPath: note.remotePath, toPath: storageTargetPath },
-    ])
-    if (!isCurrent() || !notesRef.current.some((current) => current.id === note.id)) return
-    const affectedLinkCount = detectedRepairs.reduce((total, repair) => total + repair.changedCount, 0)
-    // 相对链接修复可能涉及其他笔记正文，必须在用户看到影响范围并确认后才写入工作副本。
-    const linkRepairs = detectedRepairs.length > 0 && window.confirm(
-      `移动后检测到 ${detectedRepairs.length} 篇笔记中的 ${affectedLinkCount} 个相对链接需要更新，是否一并修复？`,
-    ) ? detectedRepairs : []
+      normalizedTitle ? "重命名" : "移动",
+    )
+    if (!prepared || !isCurrent() || !notesRef.current.some((current) => current.id === note.id)) return
+    const { linkRepairs, unavailableCount } = prepared
     const repairsByNoteId = new Map(linkRepairs.map((repair) => [repair.noteId, repair]))
     const prepareRouteMove = (nextId: string) => {
       const currentLocation = locationRef.current
@@ -3748,15 +3769,13 @@ function App() {
 
     const sourceStorageDirectory = toStorageDirectoryPath(folderPath)
     const targetStorageDirectory = toStorageDirectoryPath(targetFolder)
-    const { repairs: detectedRepairs, unavailableCount } = await prepareMarkdownLinkRepairs([{
+    const prepared = await prepareMarkdownLinkRepairs({
       fromPath: sourceStorageDirectory,
       kind: "directory",
       toPath: targetStorageDirectory,
-    }])
-    const affectedLinkCount = detectedRepairs.reduce((total, repair) => total + repair.changedCount, 0)
-    const linkRepairs = detectedRepairs.length > 0 && window.confirm(
-      `重命名文件夹后检测到 ${detectedRepairs.length} 篇笔记中的 ${affectedLinkCount} 个相对链接需要更新，是否一并修复？`,
-    ) ? detectedRepairs : []
+    }, "重命名")
+    if (!prepared) return
+    const { linkRepairs, unavailableCount } = prepared
 
     setIsManagingNote(true)
     setVaultError(null)
@@ -3938,11 +3957,9 @@ function App() {
       kind: "directory",
       toPath: targetStorageDirectory,
     }
-    const { repairs: detectedRepairs, unavailableCount } = await prepareMarkdownLinkRepairs([pathMove])
-    const affectedLinkCount = detectedRepairs.reduce((total, repair) => total + repair.changedCount, 0)
-    const linkRepairs = detectedRepairs.length > 0 && window.confirm(
-      `重命名文件夹后检测到 ${detectedRepairs.length} 篇笔记中的 ${affectedLinkCount} 个相对链接需要更新，是否一并修复？`,
-    ) ? detectedRepairs : []
+    const prepared = await prepareMarkdownLinkRepairs(pathMove, "重命名")
+    if (!prepared) return
+    const { linkRepairs, unavailableCount } = prepared
     const selectedRepairIds = new Set(linkRepairs.map((repair) => repair.noteId))
 
     setIsManagingNote(true)
@@ -5300,6 +5317,7 @@ function App() {
       </Route>
       <Route element={<Navigate replace to="/notes" />} path="*" />
       </Routes>
+      {repairDialog}
       <QuickWebDavConnectDialog
         account={loadWebDavConfig().username}
         onConnect={async (password) => {
