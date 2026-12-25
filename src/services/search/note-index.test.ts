@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 
-import { extractFrontmatter, extractWikiLinks, indexVaultFiles, normalizeNoteTarget } from "@/services/search/note-index"
+import type { Note } from "@/types/note"
+import { extractFrontmatter, extractWikiLinks, findBacklinks, indexVaultFiles, normalizeNoteTarget } from "@/services/search/note-index"
 import type { VaultAdapter } from "@/services/vault/vault-adapter"
 
 describe("note index", () => {
@@ -15,7 +16,23 @@ describe("note index", () => {
       "排除 ![图片](../attachments/产品规划.md) 与 [外站](https://example.com/readme.md)",
     ].join("\n")
 
-    expect(extractWikiLinks(content)).toEqual(["产品规划", "历史方案", "技术 方案"])
+    expect(extractWikiLinks(content)).toEqual(["产品规划", "历史方案", { href: "../docs/产品规划.md" }, { href: "../docs/技术 方案.md" }])
+  })
+
+  it("依据来源笔记解析路径，区分跨目录同名、编码文件名和旧双链", () => {
+    const note = (path: string, content = ""): Note => ({
+      id: path, remotePath: path, title: path.split("/").pop()!.slice(0, -3),
+      content, outgoingLinks: extractWikiLinks(content), preview: "", starred: false, updatedAt: "",
+    })
+    const source = note("/库/来源/索引.md", "[日报](../A/日报.md?x=1#结论) [编码](../A/a%2520b.md) [图](../A/%23图.md)")
+    const legacy = note("/库/旧.md", "[[日报#结论|入口]]")
+    const a = note("/库/A/日报.md", "[本人](日报.md)")
+    const b = note("/库/B/日报.md")
+    expect(findBacklinks([source, legacy, a], a)).toEqual([source, legacy])
+    expect(findBacklinks([source, legacy, a], b)).toEqual([legacy])
+    expect(findBacklinks([source], note("/库/A/a%20b.md"))).toEqual([source])
+    expect(findBacklinks([source], note("/库/A/a b.md"))).toEqual([])
+    expect(findBacklinks([source], note("/库/A/#图.md"))).toEqual([source])
   })
 
   it("解析 Obsidian Frontmatter 的行内与列表标签", () => {

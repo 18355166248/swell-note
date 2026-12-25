@@ -76,7 +76,8 @@ import {
   deleteSyncedVaultAttachments,
   discardPendingVaultAttachments,
   listPendingVaultAttachments,
-  listVaultAttachments,
+  listWorkingCopyAttachments,
+  purgeTrashAttachments,
   listCachedNoteDocuments,
   listVaultCaches,
   loadVaultAttachment,
@@ -107,6 +108,7 @@ import {
 import {
   extractWikiLinks,
   extractFrontmatter,
+  findBacklinks,
   indexVaultFiles,
   normalizeNoteTarget,
 } from "@/services/search/note-index"
@@ -184,6 +186,7 @@ import {
   buildLocalTrashPath,
   createTrashId,
   isTrashEntryExpired,
+  restoreWebDavNote,
   type TrashEntry,
   type TrashRetentionDays,
 } from "@/services/trash/trash-entry"
@@ -668,7 +671,7 @@ function App() {
       return
     }
     let cancelled = false
-    void listPendingVaultAttachments(activeCacheMeta.id)
+    void listPendingVaultAttachments(activeCacheMeta.id, { notes: notesRef.current, trash: trashEntries })
       .then((entries) => {
         if (cancelled) return
         setPendingAttachmentCount(entries.length)
@@ -680,7 +683,7 @@ function App() {
         setFailedAttachmentCount(0)
       })
     return () => { cancelled = true }
-  }, [activeCacheMeta])
+  }, [activeCacheMeta, trashEntries])
 
   useEffect(() => registerLifecycleSave(async () => {
     // 定时器里的内容就是最近一笔待保存正文；先转为实际任务，再等待路径队列排空。
@@ -899,15 +902,7 @@ function App() {
     () => resolveQuickTaskTarget(activeNote, availableNotes),
     [activeNote, availableNotes],
   )
-  const activeTarget = activeNote ? normalizeNoteTarget(activeNote.title) : ""
-  const backlinks = useMemo(
-    () => activeTarget
-      ? availableNotes.filter((note) =>
-          note.id !== activeNoteId && note.outgoingLinks?.includes(activeTarget),
-        )
-      : [],
-    [activeNoteId, activeTarget, availableNotes],
-  )
+  const backlinks = useMemo(() => findBacklinks(availableNotes, activeNote), [activeNote, availableNotes])
   const connected = vaultSession !== null && vaultNoteCount > 0
   const starredNoteCount = useMemo(
     () => availableNotes.filter((note) => note.starred).length,
@@ -1867,9 +1862,6 @@ function App() {
     } else {
       scheduleLocalSave(note, content)
     }
-    // 走到这里一定是附件回退：原编辑器已卸载，插入位置从书签改成了末尾追加。
-    // 发起上传的编辑器组件可能已卸载，提示放在跨笔记切换存活的库级横幅上，不伪装成原位成功。
-    setVaultError(`「${note.title}」编辑器已切换，附件追加到了笔记末尾`)
   }
 
   /**
@@ -1886,6 +1878,7 @@ function App() {
     // 落点失效时的显式降级：把引用追加到**原笔记**末尾，判断与说明见 resolveAttachmentFallback。
     const { activeCacheMeta } = assetResolverContextRef.current
     try {
+      // 追加位置随批次显示在「附件记录」，切走后的成功写入也不应触发全局错误横幅。
       return resolveAttachmentFallback({
         activeCacheId: activeCacheMeta?.id ?? null,
         content: (noteId) => notesRef.current.find((candidate) => candidate.id === noteId)?.content ?? "",
@@ -1936,6 +1929,9 @@ function App() {
           tags: item.tags,
           title: item.path.split("/").pop()?.replace(/\.(?:canvas|md)$/i, "") ?? item.path,
         })))
+        if (generation !== indexGenerationRef.current) return
+        // 进入聚合页时只读到了先前的批次。后续正文随索引到达，避免每批重读整个库。
+        const aggregate = ["/todos", "/calendar"].includes(locationRef.current.pathname)
         const indexedByPath = new Map(batch.map((item) => [normalizeVaultPathIdentity(item.path), item]))
         setNotes((current) => current.map((note) => {
           const indexedNote = note.remotePath ? indexedByPath.get(normalizeVaultPathIdentity(note.remotePath)) : undefined
@@ -1944,12 +1940,18 @@ function App() {
             && !hasLocalChanges
             ? {
                 ...note,
+                ...(aggregate && !note.contentLoaded ? {
+                  baseContent: indexedNote.content,
+                  content: indexedNote.content,
+                  contentLoaded: true,
+                  searchText: indexedNote.searchText,
+                } : {}),
                 contentCached: true,
                 outgoingLinks: indexedNote.outgoingLinks,
                 frontmatter: indexedNote.frontmatter,
                 // 建索引前列表只有文件路径可显示；读到正文后同步补上真正的摘要。
                 preview: buildNotePreview(indexedNote.content, note.format),
-                readOnly: note.format === "canvas" || (note.source === "webdav" ? !note.contentLoaded : note.readOnly),
+                readOnly: note.format === "canvas" || (note.source === "webdav" ? !aggregate && !note.contentLoaded : note.readOnly),
                 revision: indexedNote.revision ?? note.revision,
                 tags: indexedNote.tags,
                 syncStatus: note.source === "webdav" ? note.syncStatus ?? "synced" : note.syncStatus,
@@ -2242,6 +2244,7 @@ function App() {
         contentLoaded,
         contentCached: preserveWorkingCopy || Boolean(loadedDocument) || reuseCachedContent || cachedContentMatchesRemote,
         pendingOperation: workingCopy?.pendingOperation,
+        operationBeforeDelete: workingCopy?.operationBeforeDelete,
         writeContentAfterMove: workingCopy?.writeContentAfterMove,
         previousRemotePath: workingCopy?.previousRemotePath,
         syncError: preserveWorkingCopy ? workingCopy!.syncError : undefined,
@@ -2417,11 +2420,6 @@ function App() {
         const persisted = await saveVaultNoteQueueCheckpoint(cacheId, checkpoint)
         if (scope.isCurrent() && activeCacheIdRef.current === cacheId) latestCacheSnapshotRef.current = persisted
         return persisted.notes
-      },
-      onDeleteCommitted: async (pendingNote) => {
-        await discardPendingVaultAttachments(cacheId, new Set([pendingNote.id]))
-        const remaining = await listPendingVaultAttachments(cacheId)
-        if (scope.isCurrent() && activeCacheIdRef.current === cacheId) setPendingAttachmentCount(remaining.length)
       },
       onEvent: (event) => {
         if (!scope.isCurrent() || activeCacheIdRef.current !== cacheId) return
@@ -3413,12 +3411,31 @@ function App() {
     const storageTargetPath = adapter?.getStoragePath?.(targetPath)
       ?? (isWebDavNote ? offlineWebDavTarget : targetPath)
     if (storageTargetPath === note.remotePath) return
+    const targetIdentity = normalizeVaultPathIdentity(storageTargetPath)
+    // 云端改名和移动先在本机换 ID。待删除的条目及尚未移走的原路径也不能被复用。
+    const targetOccupied = () => isWebDavNote && notesRef.current.some((candidate) =>
+      candidate.id !== note.id && (
+        candidate.id === `webdav:${storageTargetPath}`
+        || (candidate.remotePath && normalizeVaultPathIdentity(candidate.remotePath) === targetIdentity)
+        || (candidate.previousRemotePath && normalizeVaultPathIdentity(candidate.previousRemotePath) === targetIdentity)
+      ),
+    )
+    if (targetOccupied()) {
+      setVaultError(`目标目录已存在同名笔记：${filename}`)
+      return
+    }
     const prepared = await prepareMarkdownLinkRepairs(
       { fromPath: note.remotePath, toPath: storageTargetPath },
       normalizedTitle ? "重命名" : "移动",
     )
+    // 链接检测与弹窗确认期间可能切库或出现同名笔记，写入前重新核对来源和目标。
     if (!prepared || !isCurrent() || !notesRef.current.some((current) => current.id === note.id)) return
     const { linkRepairs, unavailableCount } = prepared
+    if (targetOccupied()) {
+      setVaultError(`目标目录已存在同名笔记：${filename}`)
+      return
+    }
+    setVaultError(null)
     const repairsByNoteId = new Map(linkRepairs.map((repair) => [repair.noteId, repair]))
     const prepareRouteMove = (nextId: string) => {
       const currentLocation = locationRef.current
@@ -3780,10 +3797,12 @@ function App() {
     setIsManagingNote(true)
     setVaultError(null)
     try {
-      await adapter.moveDirectory(
-        sourceStorageDirectory,
-        targetStorageDirectory,
-      )
+      const copied = await adapter.moveDirectory(sourceStorageDirectory, targetStorageDirectory)
+      // 浏览器复制会改变修改时间。只有源版本仍一致时，才把后续写入的校验基准迁到新文件。
+      const movedRevision = (path: string, previous?: string) => {
+        const pair = copied?.get(path)
+        return pair && (!previous || previous === pair.source) ? pair.target : previous
+      }
       const plans = new Map(candidates.flatMap((note) => {
         const filename = note.remotePath?.split("/").pop()
         const target = filename
@@ -3793,6 +3812,7 @@ function App() {
           folder: target.folder,
           id: `${adapter.kind}:${target.relativePath}`,
           remotePath: target.relativePath,
+          revision: movedRevision(target.relativePath, revisionByPathRef.current.get(note.remotePath ?? "") ?? note.revision),
         }] as const] : []
       }))
       const writtenRepairs = new Map<string, { content: string; revision?: string }>()
@@ -3801,7 +3821,7 @@ function App() {
           const writeResult = await adapter.writeTextFile?.(
             repair.newPath,
             repair.content,
-            revisionByPathRef.current.get(repair.oldPath),
+            movedRevision(repair.newPath, revisionByPathRef.current.get(repair.oldPath)),
           )
           if (!writeResult) continue
           revisionByPathRef.current.delete(repair.oldPath)
@@ -3828,7 +3848,7 @@ function App() {
               revision: written.revision,
             }
           : note
-        return plan ? { ...repaired, ...plan, modifiedAt: Date.now(), updatedAt: "刚刚移动" } : repaired
+        return plan ? { ...repaired, ...plan, revision: written?.revision ?? plan.revision, modifiedAt: Date.now(), updatedAt: "刚刚移动" } : repaired
       }))
       setSaveStates((current) => {
         const next = { ...current }
@@ -3843,7 +3863,7 @@ function App() {
         const plan = plans.get(note.id)
         if (!plan || !note.remotePath) continue
         revisionByPathRef.current.delete(note.remotePath)
-        revisionByPathRef.current.set(plan.remotePath, writtenRepairs.get(note.id)?.revision ?? note.revision)
+        revisionByPathRef.current.set(plan.remotePath, writtenRepairs.get(note.id)?.revision ?? plan.revision)
         if (activeCacheMeta) void remapNoteVersions(activeCacheMeta.id, note.id, plan.id)
       }
       setVaultDirectories((current) => current.map((path) =>
@@ -4114,29 +4134,66 @@ function App() {
     }
   }
 
-  const deleteWebDavFolder = (folderPath: string) => {
-    if (activeCacheMeta?.sourceKind !== "webdav" || isRefreshingVault) {
+  const deleteWebDavFolder = async (folderPath: string) => {
+    if (activeCacheMeta?.sourceKind !== "webdav" || isRefreshingVault || isManagingNote || activeSyncRunRef.current || vaultMutationBarrierRef.current) {
       setVaultError("当前状态不能删除该文件夹")
       return
     }
-    const candidates = notes
-      .filter((note) => note.source === "webdav" && note.pendingOperation !== "delete" && noteBelongsToFolder(note, folderPath))
-    const candidateIds = new Set(candidates.map((note) => note.id))
-    if (candidateIds.size === 0) return
+    const cacheId = activeCacheMeta.id
+    const candidates = notes.filter((note) => note.source === "webdav" && note.pendingOperation !== "delete" && noteBelongsToFolder(note, folderPath))
+    if (!candidates.length) return
+    // 目录列表里可能只有摘要。远端删除成功会清除正文缓存，必须先给回收站留一份可恢复的正文。
+    const snapshots = new Map<string, Note>()
+    setIsManagingNote(true)
+    setVaultError(null)
+    try {
+      for (const note of candidates) {
+        if (activeCacheIdRef.current !== cacheId) return
+        if (note.contentLoaded) {
+          snapshots.set(note.id, note)
+          continue
+        }
+        const cached = note.contentCached ? await loadCachedNoteDocument(cacheId, note.id) : null
+        if (cached) {
+          snapshots.set(note.id, { ...hydrateNoteFromCachedDocument(note, cached), readOnly: note.format === "canvas" })
+          continue
+        }
+        if (!vaultSession || !note.remotePath || note.pendingOperation === "create" || note.syncStatus === "modified") {
+          throw new Error(`《${note.title}》缺少可恢复的正文，请先重新连接并打开笔记`)
+        }
+        const path = resolveWebDavPhysicalPath(note.remotePath, pendingDirectoryMovesRef.current, vaultSession)
+        const document = await vaultSession.readTextFile(path)
+        if (note.revision && document.revision !== note.revision) throw new Error(`《${note.title}》远端版本已变更，请先同步`)
+        snapshots.set(note.id, {
+          ...note, ...indexNoteContent(document.content), baseContent: document.content, content: document.content,
+          contentCached: true, contentLoaded: true, readOnly: note.format === "canvas", revision: document.revision,
+          preview: buildNotePreview(document.content, note.format),
+        })
+      }
+      if (activeCacheIdRef.current !== cacheId) return
+      // 等待读取时若笔记已改动或开始同步，不能把旧快照当作最新正文删除。
+      const latest = new Map(notesRef.current.map((note) => [note.id, note]))
+      if (activeSyncRunRef.current || candidates.some((note) => {
+        const current = latest.get(note.id)
+        return !current || current.pendingOperation !== note.pendingOperation || current.localEditSequence !== note.localEditSequence
+          || (current.contentLoaded && current.content !== snapshots.get(note.id)?.content)
+      })) throw new Error("文件夹内容已变化，请重新确认")
+    } catch (error) {
+      if (activeCacheIdRef.current === cacheId) setVaultError(error instanceof Error ? error.message : "未能读取完整正文，文件夹未删除")
+      return
+    } finally {
+      if (activeCacheIdRef.current === cacheId) setIsManagingNote(false)
+    }
+    const candidateIds = new Set(snapshots.keys())
     const createdIds = new Set(notes
       .filter((note) => candidateIds.has(note.id) && note.pendingOperation === "create")
       .map((note) => note.id))
-    if (activeCacheMeta?.sourceKind === "webdav" && createdIds.size > 0) {
-      void discardPendingVaultAttachments(activeCacheMeta.id, createdIds)
-        .then(() => listPendingVaultAttachments(activeCacheMeta.id))
-        .then((entries) => setPendingAttachmentCount(entries.length))
-    }
     // 已上传文件进入可撤销墓碑；从未上传的新文件直接撤销创建，因此不会产生远端 DELETE。
     setNotes((current) => current
       .filter((note) => !createdIds.has(note.id))
       .map((note) => candidateIds.has(note.id)
         ? {
-            ...note,
+            ...snapshots.get(note.id)!,
             operationBeforeDelete: note.pendingOperation === "move" ? "move" as const : undefined,
             pendingOperation: "delete" as const,
             previousRemotePath: note.previousRemotePath ?? note.remotePath,
@@ -4159,7 +4216,7 @@ function App() {
       folderPath,
       id: createTrashId(),
       kind: "folder",
-      notes: candidates,
+      notes: [...snapshots.values()],
       originalPath: folderPath,
       source: "webdav",
     }, ...current])
@@ -4185,7 +4242,7 @@ function App() {
       void deleteLocalFolder(folderPath)
       return
     }
-    deleteWebDavFolder(folderPath)
+    void deleteWebDavFolder(folderPath)
   }
 
   const discardEmptyDraft = async (note: Note) => {
@@ -4256,11 +4313,6 @@ function App() {
       return
     }
     const notePath = note.remotePath
-    if (isWebDavNote && note.pendingOperation === "create" && activeCacheMeta?.sourceKind === "webdav") {
-      await discardPendingVaultAttachments(activeCacheMeta.id, new Set([note.id]))
-      setPendingAttachmentCount((await listPendingVaultAttachments(activeCacheMeta.id)).length)
-    }
-
     if (note.pendingOperation === "create") {
       const currentIndex = notes.findIndex((candidate) => candidate.id === note.id)
       const remainingNotes = notes.filter((candidate) => candidate.id !== note.id)
@@ -4451,6 +4503,7 @@ function App() {
     setIsManagingNote(true)
     setVaultError(null)
     const restoredEntryIds = new Set<string>()
+    const workingNotes = [...notesRef.current]
     let restoredNoteCount = 0
 
     for (const entry of entries) {
@@ -4483,43 +4536,23 @@ function App() {
             setVaultDirectories(directories.map(deriveDirectoryPath))
           }
         } else {
-          // 同步前仍保留墓碑时直接撤销；远端已经删除时则以原正文建立“待创建”工作副本。
-          setNotes((current) => {
-            const next = [...current]
-            for (const snapshot of entry.notes) {
-              const existingIndex = next.findIndex((note) => note.id === snapshot.id && note.pendingOperation === "delete")
-              if (existingIndex >= 0) {
-                const existing = next[existingIndex]
-                next[existingIndex] = {
-                  ...existing,
-                  operationBeforeDelete: undefined,
-                  pendingOperation: existing.operationBeforeDelete,
-                  syncError: undefined,
-                  syncStatus: existing.operationBeforeDelete ? "modified" : "synced",
-                  updatedAt: "刚刚恢复",
-                }
-                continue
-              }
-              const remotePath = snapshot.remotePath ?? entry.originalPath
-              next.unshift({
-                ...snapshot,
-                id: `webdav:${remotePath}`,
-                operationBeforeDelete: undefined,
-                pendingOperation: "create",
-                previousRemotePath: undefined,
-                readOnly: false,
-                remotePath,
-                revision: undefined,
-                syncError: undefined,
-                syncStatus: "modified",
-                updatedAt: "已从回收站恢复 · 待同步",
-              })
-            }
-            return next
+          const restored = entry.notes.map((snapshot) => {
+            const path = snapshot.remotePath ?? entry.originalPath
+            const existing = workingNotes.find((note) => note.id === snapshot.id)
+            if ((existing && existing.pendingOperation !== "delete") || workingNotes.some((note) =>
+              note !== existing && note.remotePath && normalizeVaultPathIdentity(note.remotePath) === normalizeVaultPathIdentity(path),
+            )) throw new Error(`目标目录已存在同名笔记：${path}`)
+            return restoreWebDavNote(snapshot, existing, path)
           })
+          for (const note of restored) {
+            const index = workingNotes.findIndex((candidate) => candidate.id === note.id)
+            if (index < 0) workingNotes.unshift(note)
+            else workingNotes[index] = note
+          }
+          setNotes([...workingNotes])
           setSaveStates((current) => ({
             ...current,
-            ...Object.fromEntries(entry.notes.map((note) => [note.id, { status: "pending" as const }])),
+            ...Object.fromEntries(restored.map((note) => [note.id, getNoteSaveState(note)])),
           }))
         }
         restoredNoteCount += entry.notes.length
@@ -4538,6 +4571,16 @@ function App() {
 
   const purgeTrashEntries = async (entryIds: ReadonlySet<string>) => {
     const entries = trashEntries.filter((entry) => entryIds.has(entry.id))
+    if (activeCacheMeta?.sourceKind === "webdav") {
+      try {
+        // 手动永久删除和到期清理共用此入口，仍在使用的附件必须保留。
+        await purgeTrashAttachments(activeCacheMeta.id, { notes: notesRef.current, trash: trashEntries }, entryIds)
+        if (activeCacheIdRef.current !== activeCacheMeta.id) return
+      } catch (error) {
+        setVaultError(error instanceof Error ? error.message : "清理回收站附件失败")
+        return
+      }
+    }
     const purgedIds = new Set<string>()
     for (const entry of entries) {
       try {
@@ -4568,23 +4611,16 @@ function App() {
       return
     }
     const note = notes.find((candidate) => candidate.id === noteId && candidate.pendingOperation === "delete")
-    if (!note) return
-    setNotes((current) => current.map((candidate) => candidate.id === noteId
-      ? {
-          ...candidate,
-          operationBeforeDelete: undefined,
-          pendingOperation: candidate.operationBeforeDelete,
-          syncError: undefined,
-          syncStatus: candidate.operationBeforeDelete ? "modified" : "synced",
-          updatedAt: "刚刚恢复",
-        }
-      : candidate))
+    const snapshot = entry.notes.find((candidate) => candidate.id === noteId)
+    if (!note || !snapshot) return
+    const restored = restoreWebDavNote(snapshot, note)
+    setNotes((current) => current.map((candidate) => candidate.id === noteId ? restored : candidate))
     setTrashEntries((current) => current.map((candidate) => candidate.id === entry.id
       ? { ...candidate, notes: candidate.notes.filter((item) => item.id !== noteId) }
       : candidate))
     setSaveStates((current) => ({
       ...current,
-      [noteId]: note.operationBeforeDelete ? { status: "pending" } : { status: "saved" },
+      [noteId]: getNoteSaveState(restored),
     }))
     setVaultNoteCount((count) => count + 1)
   }
@@ -4744,7 +4780,7 @@ function App() {
           requiresLocalContent: note.syncStatus === "modified" || note.syncStatus === "conflict" || note.pendingOperation === "create" || note.writeContentAfterMove,
           storagePath: note.remotePath ?? "",
         })),
-        cachedAttachments: (await listVaultAttachments(activeCacheMeta.id)).map((entry) => ({
+        cachedAttachments: (await listWorkingCopyAttachments(activeCacheMeta.id, { notes: notesRef.current, trash: trashEntries })).map((entry) => ({
           data: new Uint8Array(entry.data),
           mimeType: entry.mimeType,
           path: toBackupDisplayPath(entry.path),

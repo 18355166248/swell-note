@@ -12,11 +12,11 @@ export function collectAttachmentBlocks(state: EditorState): AttachmentBlock[] {
   const blocks: AttachmentBlock[] = []
   syntaxTree(state).iterate({ enter(node) {
     if (node.name !== "Link") return
-    const url = node.node.getChild("URL")
     const line = state.doc.lineAt(node.from)
-    const source = state.sliceDoc(node.from, node.to)
     // 只接管独占一行的附件，句内链接仍保留文本选区和正常 Markdown 编辑。
-    if (line.text.trim() !== source || state.doc.lineAt(node.to).number !== line.number) return
+    const source = line.text.trim()
+    if (node.to > line.to || source.length !== node.to - node.from) return
+    const url = node.node.getChild("URL")
     const raw = url ? markdownDestination(state.sliceDoc(url.from, url.to)) : resolveDocumentReference(node.node, state.doc)?.source
     if (!raw) return
     const href = parseVaultAssetHref(raw) ?? (isRelativeAttachmentHref(raw) ? raw : null)

@@ -668,10 +668,14 @@ describe("附件写入队列", () => {
     const { write } = recordingWriter(() => ({}))
     const queue = createAttachmentQueue({ fallback, write })
 
+    let replay: (() => void) | undefined
     queue.enqueue({ files: [file("undone.png")], target: targetA, insertions: {
       capture: () => ({
         dispose: () => {},
-        place: () => ({ results: ["dropped"], dropped: 1, leftover: [], placed: 0, slots: [null], unplaced: "" }),
+        place: () => ({
+          results: ["dropped"], dropped: 1, leftover: [], placed: 0, slots: [null], unplaced: "",
+          onReplay: notify => { replay = notify },
+        }),
       }),
     } })
     await until(() => queue.getSnapshot()[0].status === "done")
@@ -680,6 +684,9 @@ describe("附件写入队列", () => {
     expect(fallback).not.toHaveBeenCalled()
     expect(batch.insertion).toBe("failed")
     expect(batch.notice).toContain("可点「重新插入引用」")
+    replay!()
+    expect(queue.getSnapshot()[0]).toMatchObject({ insertion: "inserted", pendingReferenceCount: 0 })
+    expect(queue.reinsert(batch.id)).toBe(false)
   })
 
   it("references 只给已写入附件的引用，没写成一个都不给", async () => {
@@ -777,6 +784,31 @@ describe("附件写入队列", () => {
     // references 是「已写入过什么」的账，与插了几次无关：反复补插不会让它越滚越长。
     expect(queue.references(batchId)).toBe(before)
     expect(queue.references(batchId)).toBe("![x.png](attachments/x.png)\n")
+  })
+
+  it("连续插入新附件只裁剪普通历史，仍可恢复旧笔记的失败项和缺失引用", async () => {
+    let offline = true
+    const { calls, write } = recordingWriter(([item]) => offline && item.name === "失败.png" ? { errors: ["写入失败"] } : {})
+    const queue = createAttachmentQueue({ fallback: () => ({ notice: "无法追加", placed: false }), write })
+    const insertion = fakeInsertion()
+    const failed = queue.enqueue({ files: [file("失败.png")], target: targetA, insertions: insertion.insertions })!
+    const missing = queue.enqueue({ files: [file("缺失.png")], target: targetA, insertions: {
+      capture: (options) => options.reinsert ? insertion.insertions.capture(options) : null,
+    } })!
+    await until(() => queue.getSnapshot()[1].status === "done")
+    for (let index = 0; index < 6; index++) {
+      const id = queue.enqueue({ files: [file(`新图${index}.png`)], target: targetB, insertions: fakeInsertion().insertions })
+      await until(() => queue.getSnapshot().some((batch) => batch.id === id && batch.status === "done"))
+    }
+    expect(queue.getSnapshot().filter((batch) => batch.target.noteId === targetA.noteId).map((batch) => batch.id)).toEqual([failed, missing])
+    expect(queue.getSnapshot().filter((batch) => batch.target.noteId === targetB.noteId)).toHaveLength(4)
+    offline = false
+    expect(queue.reinsert(missing)).toBe(true)
+    const retry = queue.retry(failed)
+    expect(retry).not.toBeNull()
+    await until(() => queue.getSnapshot().some((batch) => batch.id === retry && batch.status === "done"))
+    expect(calls.filter((call) => call.target.noteId === targetA.noteId).map((call) => call.files)).toEqual([["失败.png"], ["缺失.png"], ["失败.png"]])
+    expect(insertion.inserted).toEqual(["![缺失.png](attachments/缺失.png)\n", "![失败.png](attachments/失败.png)\n"])
   })
 
   it("已结束的批次可以撤掉，进行中的不允许，快照始终是新对象", async () => {

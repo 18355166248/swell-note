@@ -1,3 +1,6 @@
+import { extractWikiLinks } from "@/services/search/note-index"
+import { extractAttachmentSources } from "@/services/vault/attachment-maintenance"
+import { resolveVaultAssetPath } from "@/services/vault/vault-path"
 import type { Note } from "@/types/note"
 import type { VaultSourceKind } from "@/services/vault/vault-adapter"
 import type { TrashEntry } from "@/services/trash/trash-entry"
@@ -63,7 +66,7 @@ export type VaultNoteDocument = {
   frontmatter?: Record<string, string | string[]>
   key: string
   noteId: string
-  outgoingLinks?: string[]
+  outgoingLinks?: Note["outgoingLinks"]
   path?: string
   tags?: string[]
   title: string
@@ -132,13 +135,94 @@ export async function loadVaultAttachment(cacheId: string, path: string) {
   return entry ?? null
 }
 
-export async function listPendingVaultAttachments(cacheId: string) {
+type AttachmentScope = Pick<VaultCacheSnapshot, "notes" | "trash">
+
+// 移入回收站不能销毁唯一的本地二进制，也不能把已删除的草稿附件提前上传。
+// 按删除时间区分后来复用同一路径的新稿。仅有待处理附件命中回收站时才检查共享引用。
+async function splitTrashAttachments(
+  entries: VaultAttachmentCacheEntry[],
+  scope: AttachmentScope,
+  loadDocuments: () => Promise<VaultNoteDocument[]>,
+) {
+  const deletedAt = new Map<string, number>()
+  for (const item of scope.trash ?? []) {
+    if (item.source !== "webdav") continue
+    for (const note of item.notes) deletedAt.set(note.id, Math.max(deletedAt.get(note.id) ?? 0, item.deletedAt))
+  }
+  const archived = new Set(entries.filter((entry) =>
+    entry.status !== "synced" && entry.createdAt <= (deletedAt.get(entry.noteId) ?? -1),
+  ))
+  const reassigned: VaultAttachmentCacheEntry[] = []
+  if (!archived.size) return { active: entries, archived: [], reassigned }
+
+  const live = scope.notes.filter((note) => note.pendingOperation !== "delete")
+  const documents = live.some((note) => !note.contentLoaded)
+    ? new Map((await loadDocuments()).map((doc) => [doc.noteId, doc.content]))
+    : new Map<string, string>()
+  const owners = new Map<string, string>()
+  for (const note of live) {
+    const body = note.contentLoaded ? note.content : documents.get(note.id)
+    if (!body || !note.remotePath) continue
+    for (const source of extractAttachmentSources(body)) {
+      const path = resolveVaultAssetPath(note.remotePath, source)
+      if (path) owners.set(path, note.id)
+    }
+  }
+  const active: VaultAttachmentCacheEntry[] = []
+  for (const entry of entries) {
+    if (!archived.has(entry)) active.push(entry)
+    else {
+      const owner = owners.get(entry.path)
+      if (owner) {
+        archived.delete(entry)
+        const shared = { ...entry, noteId: owner }
+        active.push(shared)
+        if (owner !== entry.noteId) reassigned.push(shared)
+      }
+    }
+  }
+  return { active, archived: [...archived], reassigned }
+}
+
+export async function listWorkingCopyAttachments(cacheId: string, scope?: AttachmentScope) {
+  const entries = await listVaultAttachments(cacheId)
+  if (!entries.some((entry) => entry.status !== "synced")) return entries
+  if (!scope) {
+    // 重连时必须读取目标库的回收站，不能借用仍显示在界面上的旧库。
+    const database = await openDatabase()
+    try {
+      scope = await requestResult<VaultCacheSnapshot | undefined>(
+        database.transaction(VAULT_STORE).objectStore(VAULT_STORE).get(cacheId),
+      )
+    } finally { database.close() }
+  }
+  if (!scope?.trash?.length) return entries
+  return (await splitTrashAttachments(entries, scope, () => listCachedNoteDocuments(cacheId))).active
+}
+
+export async function listPendingVaultAttachments(cacheId: string, scope?: AttachmentScope) {
+  return (await listWorkingCopyAttachments(cacheId, scope)).filter((entry) => entry.status !== "synced")
+}
+
+export async function purgeTrashAttachments(cacheId: string, scope: AttachmentScope, purged: ReadonlySet<string>) {
+  const trash = scope.trash ?? []
+  const retained = trash.filter((item) => !purged.has(item.id)).flatMap((item) => item.notes)
+  // 原归属被永久删除时，同一事务内把共享图片移交给保留项。仍在使用的笔记优先于回收站。
   const database = await openDatabase()
-  const entries = await requestResult<VaultAttachmentCacheEntry[]>(
-    database.transaction(ATTACHMENT_STORE, "readonly").objectStore(ATTACHMENT_STORE).index("cacheId").getAll(cacheId),
-  )
-  database.close()
-  return entries.filter((entry) => entry.status !== "synced").sort((left, right) => left.createdAt - right.createdAt)
+  try {
+    const transaction = database.transaction([ATTACHMENT_STORE, DOCUMENT_STORE], "readwrite")
+    const store = transaction.objectStore(ATTACHMENT_STORE)
+    const entries = await requestResult<VaultAttachmentCacheEntry[]>(store.index("cacheId").getAll(cacheId))
+    const { archived, reassigned } = await splitTrashAttachments(entries, {
+      notes: [...retained, ...scope.notes],
+      trash: trash.filter((item) => purged.has(item.id)),
+    }, () => requestResult<VaultNoteDocument[]>(transaction.objectStore(DOCUMENT_STORE).index("cacheId").getAll(cacheId)))
+    for (const entry of archived) store.delete(entry.key)
+    for (const entry of reassigned) store.put(entry)
+    await transactionDone(transaction)
+  } finally {
+    database.close()
+  }
 }
 
 export async function listVaultAttachments(cacheId: string) {
@@ -288,11 +372,13 @@ export async function createVaultCacheId(identity: string) {
 }
 
 export async function saveVaultCache(snapshot: VaultCacheSnapshot, options: SaveVaultCacheOptions = {}) {
+  // 正文以库和笔记 ID 为键。拒绝冲突快照，避免同一事务内后写的正文覆盖前一篇。
+  const validDocumentKeys = new Set(snapshot.notes.map((note) => documentKey(snapshot.id, note.id)))
+  if (validDocumentKeys.size !== snapshot.notes.length) throw new Error("笔记 ID 重复，已保留上一次缓存")
   const database = await openDatabase()
   try {
     const transaction = database.transaction([VAULT_STORE, SETTINGS_STORE, DOCUMENT_STORE], "readwrite")
     const documentStore = transaction.objectStore(DOCUMENT_STORE)
-    const validDocumentKeys = new Set(snapshot.notes.map((note) => documentKey(snapshot.id, note.id)))
     const existingDocumentKeys = documentStore.index("cacheId").getAllKeys(snapshot.id)
     existingDocumentKeys.onsuccess = () => {
       for (const key of existingDocumentKeys.result) {
@@ -656,7 +742,12 @@ export async function loadVaultCache(id: string, options: LoadVaultCacheOptions 
         && (note.syncStatus === "modified" || note.syncStatus === "conflict" || Boolean(note.pendingOperation))
       return document && (hydrateAll || note.id === snapshot.activeNoteId || unsynced)
         ? hydrateNoteFromCachedDocument(note, document)
-        : { ...note, contentCached: Boolean(document), contentLoaded: false }
+        : {
+            ...note,
+            contentCached: Boolean(document),
+            contentLoaded: false,
+            outgoingLinks: document ? cachedOutgoingLinks(document, note.outgoingLinks) : note.outgoingLinks,
+          }
     }),
   }
 }
@@ -687,7 +778,7 @@ export async function loadCachedNoteDocument(cacheId: string, noteId: string) {
     database.transaction(DOCUMENT_STORE, "readonly").objectStore(DOCUMENT_STORE).get(documentKey(cacheId, noteId)),
   )
   database.close()
-  return document ?? null
+  return document ? { ...document, outgoingLinks: cachedOutgoingLinks(document) } : null
 }
 
 export async function listCachedNoteDocuments(cacheId: string) {
@@ -866,6 +957,14 @@ function toMetadataNote(note: Note, contentCached: boolean): Note {
   }
 }
 
+// 旧缓存只存标题。利用已经读出的正文补建路径索引，不额外加载笔记，也不改变按需加载状态。
+function cachedOutgoingLinks(document: VaultNoteDocument, fallback?: Note["outgoingLinks"]) {
+  const links = document.outgoingLinks ?? fallback
+  return document.content.includes("](") && !links?.some((link) => typeof link !== "string")
+    ? extractWikiLinks(document.content)
+    : links
+}
+
 export function hydrateNoteFromCachedDocument(note: Note, document: VaultNoteDocument): Note {
   return {
     ...note,
@@ -874,7 +973,7 @@ export function hydrateNoteFromCachedDocument(note: Note, document: VaultNoteDoc
     contentCached: true,
     contentLoaded: true,
     frontmatter: document.frontmatter ?? note.frontmatter,
-    outgoingLinks: document.outgoingLinks ?? note.outgoingLinks,
+    outgoingLinks: cachedOutgoingLinks(document, note.outgoingLinks),
     searchText: `${document.content} ${(document.tags ?? []).join(" ")}`.toLocaleLowerCase(),
     tags: document.tags ?? note.tags,
   }

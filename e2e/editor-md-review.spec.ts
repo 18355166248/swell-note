@@ -2,6 +2,29 @@ import { expect, test } from "@playwright/test"
 import { seedCapabilityNote, capabilityContent } from "./editor-capability-seed"
 
 const table = "| 名称 | 状态 |\n| --- | --- |\n| 苹果 | 新鲜 |\n| 香蕉 | 普通 |"
+
+test("End 在隐藏格式结尾后续写，长段落仍停在当前视觉行", async ({ page }) => {
+  const first = "开头 ***加粗斜体***"
+  const wrapped = "会自动折行的正文".repeat(32) + " **末尾**"
+  await seedCapabilityNote(page, first + "\n\n" + wrapped)
+  const editor = page.locator(".note-editor:visible .cm-content")
+  await editor.press("ControlOrMeta+Home")
+  await editor.press("End")
+  await page.keyboard.insertText("。")
+  await expect.poll(() => capabilityContent(page)).toBe(first + "。\n\n" + wrapped)
+
+  await editor.press("ControlOrMeta+Home")
+  await editor.press("ArrowDown")
+  await editor.press("ArrowDown")
+  await editor.press("End")
+  await page.keyboard.insertText("X")
+  await expect.poll(() => capabilityContent(page)).toContain("X")
+  const edited = (await capabilityContent(page)).split("\n\n")[1]
+  expect(edited.indexOf("X")).toBeGreaterThan(0)
+  expect(edited.indexOf("X")).toBeLessThan(wrapped.indexOf("**"))
+  expect(edited.replace("X", "")).toBe(wrapped)
+})
+
 test("单元格提交后，格内快捷键撤销与重做沿用正文历史", async ({ page }) => {
   await seedCapabilityNote(page, table)
   const note = page.locator(".note-editor:visible")

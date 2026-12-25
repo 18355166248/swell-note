@@ -1,3 +1,4 @@
+import type { SelectionRange } from "@codemirror/state"
 import type { EditorView } from "@codemirror/view"
 
 // 编辑器自身不滚动（.cm-scroller 是 overflow: visible），滚动发生在外层 ScrollArea，
@@ -85,17 +86,19 @@ function resolveVisibleBand(container: HTMLElement, scroller: HTMLElement): Edge
   return clampBandByBars(band, rects)
 }
 
+export function cursorRectAt(view: EditorView, range: SelectionRange): CursorRect {
+  // 自动折行的单段可能比整屏还高，优先跟随光标所在的视觉行。
+  const caret = view.coordsAtPos(range.head, range.assoc || 1)
+  if (caret) return caret
+  // 键盘缩小视口后，文末所在行可能已被虚拟化卸载，先用行块估算把它滚回来。
+  const block = view.lineBlockAt(range.head)
+  return { top: view.documentTop + block.top, bottom: view.documentTop + block.bottom }
+}
+
 export function scrollCursorIntoView(view: EditorView) {
   const scroller = findScrollParent(view.dom)
   if (!scroller) return
-  const head = view.state.selection.main.head
-  // 键盘缩小外层视口后，文末所在行可能已被 CodeMirror 虚拟化卸载，coordsAtPos
-  // 会返回 null。使用始终可查询的行块位置先把它滚回来，否则只有再次输入才恢复。
-  const block = view.lineBlockAt(head)
-  const cursor = view.coordsAtPos(head) ?? {
-    top: view.documentTop + block.top,
-    bottom: view.documentTop + block.bottom,
-  }
+  const cursor = cursorRectAt(view, view.state.selection.main)
   const delta = computeScrollAdjustment(cursor, resolveVisibleBand(view.dom, scroller))
   if (delta !== 0) scroller.scrollTop += delta
 }
@@ -105,6 +108,10 @@ export function scrollCursorIntoView(view: EditorView) {
 export function scrollElementIntoVisibleBand(element: HTMLElement, margin = 12, cursor: CursorRect = element.getBoundingClientRect()) {
   const scroller = findScrollParent(element)
   if (!scroller) return
-  const delta = computeScrollAdjustment(cursor, resolveVisibleBand(element, scroller), margin)
+  const band = resolveVisibleBand(element, scroller)
+  // 窄屏能容纳整组控件时连同保存按钮一起露出，横屏空间不足时优先保住输入框。
+  const form = element.closest(".cm-md-image-form")?.getBoundingClientRect()
+  const target = form && form.height + margin * 2 <= band.bottom - band.top ? form : cursor
+  const delta = computeScrollAdjustment(target, band, margin)
   if (delta !== 0) scroller.scrollTop += delta
 }

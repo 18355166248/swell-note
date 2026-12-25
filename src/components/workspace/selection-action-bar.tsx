@@ -8,21 +8,19 @@ import type { MarkdownEditorHandle } from "@/components/editor/markdown-editor"
 
 export type SelectionAction = "copy" | "cut" | "paste" | "selectAll"
 
-const FAILURE_HINTS: Record<SelectionAction, string> = {
-  copy: "复制失败",
-  cut: "剪切失败",
-  paste: "读不到剪贴板内容",
-  selectAll: "",
-}
-
 // 复制/剪切/粘贴/全选的执行逻辑与失败提示；独立操作条和格式栏的选区模式共用。
-export function useSelectionActions(editorRef: RefObject<MarkdownEditorHandle | null>) {
+export function useSelectionActions(editorRef: RefObject<MarkdownEditorHandle | null>, active = true) {
   const [hint, setHint] = useState("")
   const hintTimerRef = useRef<number | null>(null)
 
-  useEffect(() => () => {
-    if (hintTimerRef.current !== null) window.clearTimeout(hintTimerRef.current)
-  }, [])
+  const request = useRef(0)
+  useEffect(() => {
+    if (!active) setHint("")
+    return () => {
+      request.current++
+      if (hintTimerRef.current !== null) window.clearTimeout(hintTimerRef.current)
+    }
+  }, [active])
 
   const showHint = (message: string) => {
     setHint(message)
@@ -32,15 +30,22 @@ export function useSelectionActions(editorRef: RefObject<MarkdownEditorHandle | 
 
   const run = async (action: SelectionAction) => {
     const editor = editorRef.current
-    if (!editor) return
+    if (!editor || !active) return
+    const id = ++request.current
+    setHint("")
     if (action === "selectAll") {
       editor.selectAll()
       return
     }
-    const done = action === "copy"
-      ? await editor.copySelection()
-      : action === "cut" ? await editor.cutSelection() : await editor.pasteAtSelection()
-    if (!done) showHint(FAILURE_HINTS[action])
+    if (action === "paste") {
+      await editor.pasteAtSelection()
+      return
+    }
+    const done = action === "copy" ? await editor.copySelection() : await editor.cutSelection()
+    // 手柄已经切换或用户已收起选区时，不把旧提示带到新选区。
+    if (request.current !== id || editorRef.current !== editor) return
+    if (action === "copy") showHint(done ? "已复制" : "复制失败")
+    else if (!done) showHint("剪切失败")
   }
 
   return { hint, run }

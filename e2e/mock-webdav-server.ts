@@ -111,6 +111,14 @@ export class MockWebDavServer {
         return this.handleGet(route, path)
       case "PUT":
         return this.handlePut(route, path, request.headers(), request.postData() ?? "")
+      case "DELETE": {
+        const existing = this.files.get(path)
+        if (!existing) return route.fulfill({ status: 404, headers: CORS_HEADERS })
+        const revision = request.headers()["if-match"]
+        if (revision && existing.etag !== revision) return route.fulfill({ status: 412, headers: CORS_HEADERS })
+        this.files.delete(path)
+        return route.fulfill({ status: 204, headers: CORS_HEADERS })
+      }
       case "MKCOL": {
         const directory = ensureTrailingSlash(path)
         if (this.directories.has(directory)) return route.fulfill({ body: "already exists", headers: CORS_HEADERS, status: 405 })

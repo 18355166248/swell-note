@@ -485,13 +485,13 @@ export class EditorControl {
   }
 
   undo(): void {
-    if (this.destroyed || this.view.state.readOnly) return
+    if (this.destroyed || this.composing || this.view.state.readOnly) return
     undoCommand(this.view)
     this.view.focus()
   }
 
   redo(): void {
-    if (this.destroyed || this.view.state.readOnly) return
+    if (this.destroyed || this.composing || this.view.state.readOnly) return
     redoCommand(this.view)
     this.view.focus()
   }
@@ -601,10 +601,12 @@ export class EditorControl {
 
   private rememberSnapshot(identity: EditorDocumentIdentity): void {
     if (!identity.sessionKey) return
+    // 快照本身已包含正文，切换长笔记时复用这一份，避免再拼一次全文。
+    const json = this.view.state.toJSON(this.options.sessionFields)
     this.options.sessionStore.write(identity.sessionKey, {
-      doc: this.getDocument(),
+      doc: json.doc,
       fields: this.options.sessionFields,
-      json: this.view.state.toJSON(this.options.sessionFields as never),
+      json,
       selection: this.readSelection(this.view.state),
       updatedAt: Date.now(),
     })

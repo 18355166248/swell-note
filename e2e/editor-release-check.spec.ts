@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test"
 
+import { pauseAttachmentWrites } from "./attachment-writes"
 import { lockUnifiedCanvas, useUnifiedCanvas } from "./note-view-mode"
 
 // 编辑器三批修复（行内格式 / 表格 / 图片附件）的收尾验收：组合流程与异步边界。
@@ -163,6 +164,24 @@ async function insertImages(page: Page, names: string[]) {
   await page.locator(".formatting-toolbar input.attachment-file-input").first().setInputFiles(
     names.map((name) => ({ buffer: PNG_BUFFER, mimeType: "image/png", name })),
   )
+}
+
+async function pasteRichImage(page: Page, name: string) {
+  await page.locator(".cm-content").evaluate((editor, { alt, base64 }) => {
+    const transfer = new DataTransfer()
+    const image = document.createElement("img")
+    image.src = `file:///${alt}.png`
+    image.alt = alt
+    transfer.setData("text/html", `<p>${image.outerHTML}</p>`)
+    transfer.items.add(new File([Uint8Array.from(atob(base64), (char) => char.charCodeAt(0))], `${alt}.png`, { type: "image/png" }))
+    editor.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }))
+  }, { alt: name, base64: PNG_BUFFER.toString("base64") })
+}
+
+async function openAttachmentHistory(page: Page) {
+  await page.getByRole("button", { name: "更多操作", exact: true }).click()
+  await page.getByRole("menuitem", { name: "附件记录", exact: true }).click()
+  return page.getByRole("dialog", { name: "附件记录" })
 }
 
 function imageRefPattern(name: string) {
@@ -380,15 +399,16 @@ test.describe("编辑器三批修复收尾验收", () => {
     await openNoteFromList(page, "验收乙")
     await setAttachmentDelay(page, 0)
 
-    // 回退追加有明确反馈，不伪装成在原位成功；提示挂在跨笔记切换存活的库级横幅上。
-    await expect(page.locator("p.vault-error")).toContainText("末尾", { timeout: 15_000 })
-
     // 原笔记末尾追加（与正文之间有空行）；另一篇笔记零改动。
     await waitStored(page, NOTE_A_ID, (content) => imageRefPattern("流程四.png").test(content))
     const contentA = await readStored(page, NOTE_A_ID)
     expect(contentA.startsWith(NOTE_A_CONTENT)).toBe(true)
     expect(contentA).toMatch(/结尾段落。\n\n!\[流程四\.png\]/)
     expect(await readStored(page, NOTE_B_ID)).toBe(NOTE_B_CONTENT)
+    await expect(page.locator("p.vault-error")).toHaveCount(0)
+    const history = await openAttachmentHistory(page)
+    await expect(history).toContainText("附件已追加到「验收甲」的笔记末尾")
+    await page.keyboard.press("Escape")
 
     // 回到原笔记：内容一致，追加不进入撤销栈（撤销按钮不可用，不会撤掉别的东西）。
     await openNoteFromList(page, "验收甲")
@@ -410,8 +430,8 @@ test.describe("编辑器三批修复收尾验收", () => {
     await expect(page.locator(".cm-content")).toBeVisible()
     await setAttachmentDelay(page, 0)
 
-    await expect(page.locator("p.vault-error")).toContainText("末尾", { timeout: 15_000 })
     await waitStored(page, NOTE_A_ID, (content) => imageRefPattern("流程五.png").test(content))
+    await expect(page.locator("p.vault-error")).toHaveCount(0)
     const stored = await readStored(page, NOTE_A_ID)
     expect(stored).toMatch(/结尾段落。\n\n!\[流程五\.png\]/)
 
@@ -431,13 +451,14 @@ test.describe("编辑器三批修复收尾验收", () => {
     test.setTimeout(60_000)
     await seedReleaseVault(page)
 
-    await setAttachmentDelay(page, 900)
+    const finishWrite = await pauseAttachmentWrites(page)
     await clickLine(page, "开头段落。")
     await page.keyboard.press("End")
+    const body = page.locator(".editor-body:visible")
+    const beforePaste = await body.boundingBox()
     await insertImages(page, ["流程六.png"])
-    // 写入期间编辑区仍可输入，队列面板因此挂在正文上方（这条旧流程不关心它，
-    // 但不能让它悄悄挡住或顶掉正文）。
-    await expect(page.locator(".attachment-queue")).toBeVisible()
+    await expect(page.getByText("正在写入附件", { exact: true })).toBeVisible()
+    expect(await body.boundingBox()).toEqual(beforePaste)
 
     // 写入进行中：删掉插入点所在的段落文字（书签随事务映射到删除点）。
     await clickLine(page, "开头段落。")
@@ -445,6 +466,7 @@ test.describe("编辑器三批修复收尾验收", () => {
     await page.keyboard.press("Shift+End")
     await page.keyboard.press("Backspace")
 
+    await finishWrite("流程六.png")
     await waitStored(page, NOTE_A_ID, (content) => imageRefPattern("流程六.png").test(content))
     const final = await readStored(page, NOTE_A_ID)
     // 用户主动删除的段落文字不回填；其余内容与表格结构完整；图片只插一次。
@@ -460,7 +482,7 @@ test.describe("编辑器三批修复收尾验收", () => {
     test.setTimeout(60_000)
     await seedReleaseVault(page)
 
-    await setAttachmentDelay(page, 900)
+    const finishWrite = await pauseAttachmentWrites(page)
     await clickLine(page, "结尾段落。")
     await page.keyboard.press("End")
     await insertImages(page, ["流程七甲.png"])
@@ -468,11 +490,13 @@ test.describe("编辑器三批修复收尾验收", () => {
     // 第二批放两个文件，进度计数才有意义（单文件时「1 / 1」不携带信息，面板有意不显示）。
     await insertImages(page, ["流程七乙.png", "流程七丙.png"])
 
+    await page.getByRole("button", { name: "查看附件记录" }).click()
     const queue = page.locator(".attachment-queue")
     await expect(queue).toBeVisible()
     // 等待/写入两个状态同时可见，且是两批各自的记录，没有互相顶掉。
     await expect(queue).toContainText("正在写入")
     await expect(queue).toContainText("等待写入")
+    await finishWrite("流程七甲.png")
     // 进度必须真实：只报「第几个 / 共几个」，不出现任何百分比。
     await expect(queue).toContainText(/正在写入（[0-9]+ \/ 2）/)
     await expect(queue).not.toContainText("%")
@@ -485,6 +509,8 @@ test.describe("编辑器三批修复收尾验收", () => {
     expect(countImageRefs(current)).toBe(1)
 
     // 第二批随后完成，两批都收尾为已插入，且各只插一次。
+    await finishWrite("流程七乙.png")
+    await finishWrite("流程七丙.png")
     await waitStored(page, NOTE_A_ID, (content) => imageRefPattern("流程七丙.png").test(content))
     await expect(queue).toContainText("已插入 1 个附件")
     await expect(queue).toContainText("已插入 2 个附件")
@@ -493,12 +519,18 @@ test.describe("编辑器三批修复收尾验收", () => {
     expect(countImageRefsOf(current, "流程七甲.png")).toBe(1)
     expect(countImageRefsOf(current, "流程七乙.png")).toBe(1)
     expect(countImageRefsOf(current, "流程七丙.png")).toBe(1)
+    await page.keyboard.press("Escape")
+    await expect(page.locator(".attachment-feedback")).toHaveCount(0)
 
     // 切到另一篇笔记：队列是 App 级状态，记录留着（否则切走就等于把进度和重试入口一起丢掉），
     // 但每条仍然署名发起时的那篇笔记——这正是「不按当前打开的笔记归属」在界面上的体现。
     await openNoteFromList(page, "验收乙")
+    await page.getByRole("button", { name: "更多操作", exact: true }).click()
+    await page.getByRole("menuitem", { name: "附件记录", exact: true }).click()
     await expect(queue).toBeVisible()
     await expect(queue).toContainText("验收甲")
+    await page.keyboard.press("Escape")
+    await expect(page.getByRole("button", { name: "更多操作", exact: true })).toBeFocused()
     expect(await readStored(page, NOTE_B_ID)).toBe(NOTE_B_CONTENT)
   })
 
@@ -509,25 +541,66 @@ test.describe("编辑器三批修复收尾验收", () => {
     // 两批都发起在甲笔记，第一批还没写完就切到乙笔记。
     // 回归点：书签若在执行批次时才取，捕获到的是乙的身份，连书签自己的守卫也会通过，
     // 甲的第二批引用就会被插进乙的正文。
-    await setAttachmentDelay(page, 1200)
+    const finishWrite = await pauseAttachmentWrites(page)
     await clickLine(page, "结尾段落。")
     await page.keyboard.press("End")
     await insertImages(page, ["流程九甲.png"])
     await insertImages(page, ["流程九乙.png"])
+    await pasteRichImage(page, "待取消")
+    await waitStored(page, NOTE_A_ID, (content) => content.includes("待取消（图片写入中…）"))
 
-    const queue = page.locator(".attachment-queue")
-    await expect(queue).toBeVisible()
+    await expect(page.getByRole("button", { name: "查看附件记录" })).toBeVisible()
     await openNoteFromList(page, "验收乙")
     await expect(page.locator(".cm-content")).toContainText("验收乙另一篇正文。")
+    await expect(page.locator(".note-editor:visible .attachment-feedback")).toHaveCount(0)
 
+    // 在乙查看全局记录并取消甲的第三批，只清理甲的占位。前两批此时仍未写完。
+    await page.getByRole("button", { name: "更多操作", exact: true }).click()
+    await page.getByRole("menuitem", { name: "附件记录", exact: true }).click()
+    const cancelled = page.locator(".attachment-queue-batch").filter({ hasText: "待取消.png" })
+    await cancelled.getByRole("button", { name: "取消这批附件" }).click()
+    await expect(cancelled).toContainText("已取消")
+    await waitStored(page, NOTE_A_ID, (content) => !content.includes("待取消"))
+    await expect(page.locator("p.vault-error")).toHaveCount(0)
+    await page.keyboard.press("Escape")
+
+    await finishWrite("流程九甲.png")
+    await finishWrite("流程九乙.png")
     await waitStored(page, NOTE_A_ID, (content) => imageRefPattern("流程九乙.png").test(content))
     const contentA = await readStored(page, NOTE_A_ID)
     expect(countImageRefsOf(contentA, "流程九甲.png")).toBe(1)
     expect(countImageRefsOf(contentA, "流程九乙.png")).toBe(1)
+    await expect(page.locator("p.vault-error")).toHaveCount(0)
 
     // 乙的正文零改动：既没有甲的图片引用，也没有甲的降级追加痕迹。
-    await setAttachmentDelay(page, 0)
     expect(await readStored(page, NOTE_B_ID)).toBe(NOTE_B_CONTENT)
+  })
+
+  test("富文本图片写入期间切到短笔记续写，失败与重试只更新原笔记", async ({ page }) => {
+    await seedReleaseVault(page)
+    const finishWrite = await pauseAttachmentWrites(page)
+    await clickLine(page, "结尾段落。")
+    await page.keyboard.press("End")
+    await pasteRichImage(page, "待重试")
+    await waitStored(page, NOTE_A_ID, (content) => content.includes("待重试（图片写入中…）"))
+
+    await openNoteFromList(page, "验收乙")
+    await clickLine(page, "另一篇正文。")
+    await page.keyboard.press("End")
+    await page.keyboard.insertText("切换后续写")
+    await waitStored(page, NOTE_B_ID, (content) => content === NOTE_B_CONTENT + "切换后续写")
+    await finishWrite("待重试.png", "模拟写入失败")
+    await waitStored(page, NOTE_A_ID, (content) => content.includes("结尾段落。") && !content.includes("待重试"))
+    await expect(page.locator(".note-editor:visible .attachment-feedback, p.vault-error")).toHaveCount(0)
+
+    const history = await openAttachmentHistory(page)
+    await expect(history).toContainText("模拟写入失败")
+    await history.getByRole("button", { name: /重试失败/ }).click()
+    await finishWrite("待重试.png")
+    await waitStored(page, NOTE_A_ID, (content) => countImageRefsOf(content, "待重试.png") === 1)
+    await expect(history).toContainText("附件已追加到「验收甲」的笔记末尾")
+    expect(await readStored(page, NOTE_B_ID)).toBe(NOTE_B_CONTENT + "切换后续写")
+    await expect(page.locator("p.vault-error")).toHaveCount(0)
   })
 
   test("流程8：正文、表格、图片修改保存后，刷新完整恢复内容与引用", async ({ page }) => {

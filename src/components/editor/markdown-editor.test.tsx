@@ -9,7 +9,7 @@ import { ensureSyntaxTree } from "@codemirror/language"
 import { EditorSelection, EditorState } from "@codemirror/state"
 import { EditorView, getDrawSelectionConfig } from "@codemirror/view"
 
-import type { MarkdownEditorHandle } from "./markdown-editor"
+import type { BookmarkInsertion, MarkdownEditorHandle } from "./markdown-editor"
 import MarkdownEditor, { findPlainTextMatches, findTableWrapperAtLine, formatToolbarText, paragraphSeparatorAtEnd, selectedMarkdownRange, shouldPasteAsPlainText } from "./markdown-editor"
 import { markdownLivePreview } from "./live-preview"
 import { createAttachmentQueue } from "@/services/vault/attachment-queue"
@@ -274,7 +274,7 @@ describe("MarkdownEditor", () => {
       mount(<MarkdownEditor onChange={() => {}} onInsertFiles={onInsertFiles} ref={handle} sessionKey="vault:A" storageKey="vault:A" value="正文" />)
       act(() => { editorView().contentDOM.dispatchEvent(pasteEvent({ files: [image, ...files], html })) })
       const [, , options] = onInsertFiles.mock.calls[0]
-      return { handle, options, view: editorView() }
+      return { handle, onInsertFiles, options, view: editorView() }
     }
 
     it("写入完成后引用原位替换占位，位置仍是原顺序（文字 A → 图 → 文字 B）", () => {
@@ -299,6 +299,86 @@ describe("MarkdownEditor", () => {
       expect(after).not.toContain("图片写入中")
       expect(after.indexOf("文字 A")).toBeLessThan(after.indexOf("![示意图](attachments/示意图.png)"))
       expect(after.indexOf("![示意图](attachments/示意图.png)")).toBeLessThan(after.indexOf("文字 B"))
+      act(() => handle.current!.undo())
+      expect(editorView().state.doc.toString()).toBe("正文")
+      act(() => handle.current!.redo())
+      expect(editorView().state.doc.toString()).toBe(after)
+    })
+
+    it("图片完成前的输入单独保留，逐次撤销和重做都没有临时提示", () => {
+      const { handle, options, view } = pasteMixedImage('<p>说明</p><img src="file:///tmp/a.png" alt="示意图">', [])
+      const insertion = handle.current!.captureAttachmentInsertion({ ownerSessionKey: "vault:A", placeholders: options?.slots })!
+      act(() => view.dispatch({ changes: { from: view.state.doc.length, insert: "追加" }, userEvent: "input.type" }))
+      insertion.place([{ markdown: "![示意图](a.png)" }])
+      const after = view.state.doc.toString()
+      expect(after).toContain("![示意图](a.png)")
+      act(() => handle.current!.undo())
+      expect(view.state.doc.toString()).toContain("追加")
+      expect(view.state.doc.toString()).not.toContain("图片写入中")
+      act(() => handle.current!.undo())
+      expect(view.state.doc.toString()).not.toContain("追加")
+      act(() => handle.current!.undo())
+      expect(view.state.doc.toString()).toBe("正文")
+      for (let i = 0; i < 3; i++) {
+        act(() => handle.current!.redo())
+        expect(view.state.doc.toString()).not.toContain("图片写入中")
+      }
+      expect(view.state.doc.toString()).toBe(after)
+    })
+
+    it("先撤销再完成上传不回填正文，主动重做时插入已完成的图片", () => {
+      const { handle, options, view } = pasteMixedImage('<p>说明</p><img src="file:///tmp/a.png" alt="示意图">', [])
+      const insertion = handle.current!.captureAttachmentInsertion({ ownerSessionKey: "vault:A", placeholders: options?.slots })!
+      act(() => handle.current!.undo())
+      const result = insertion.place([{ markdown: "![示意图](a.png)" }])
+      expect(result.dropped).toBe(1)
+      expect(view.state.doc.toString()).toBe("正文")
+      act(() => handle.current!.redo())
+      expect(view.state.doc.toString()).toContain("![示意图](a.png)")
+      expect(view.state.doc.toString()).not.toContain("图片写入中")
+    })
+
+    it("先撤销再粘相同说明时，第一批的结果不能占用第二批的位置", () => {
+      const html = '<p>说明</p><img src="file:///tmp/a.png" alt="相同">'
+      const { handle, options, view, onInsertFiles } = pasteMixedImage(html, [])
+      const first = handle.current!.captureAttachmentInsertion({ placeholders: options.slots })!
+      act(() => handle.current!.undo())
+      const files = [new File(["b"], "b.png", { type: "image/png" })]
+      act(() => { view.contentDOM.dispatchEvent(pasteEvent({ files, html: html.replace("a.png", "b.png") })) })
+      const second = handle.current!.captureAttachmentInsertion({ placeholders: onInsertFiles.mock.calls[1][2].slots })!
+      const result = first.place([{ markdown: "![甲](a.png)" }])
+      expect(result.dropped).toBe(1)
+      expect(result.leftover).toEqual([])
+      second.place([{ markdown: "![乙](b.png)" }])
+      expect(view.state.doc.toString()).toContain("![乙](b.png)")
+      expect(view.state.doc.toString()).not.toContain("a.png")
+    })
+
+    it("连续粘贴时，后一个文件的插入点仍在整段图文之后", () => {
+      const { handle, options, view } = pasteMixedImage('<p>说明</p><img src="file:///tmp/a.png" alt="图"><p>尾段</p>', [])
+      const first = handle.current!.captureAttachmentInsertion({ placeholders: options.slots })!
+      const second = handle.current!.captureInsertion()!
+      first.place([{ markdown: "![甲](a.png)" }])
+      second.insert("![乙](b.png)")
+      expect(view.state.doc.toString()).toMatch(/说明[\s\S]+a.png[\s\S]+尾段[\s\S]+b.png/)
+    })
+
+    it("先续写再撤销两次，图片完成后仍能逐次重做粘贴和续写", () => {
+      const { handle, options, view } = pasteMixedImage('<p>说明</p><img src="file:///tmp/a.png" alt="图">', [])
+      const insertion = handle.current!.captureAttachmentInsertion({ placeholders: options.slots })!
+      act(() => view.dispatch({ changes: { from: view.state.doc.length, insert: "补充" }, userEvent: "input.type" }))
+      act(() => handle.current!.undo())
+      act(() => handle.current!.undo())
+      insertion.place([{ markdown: "![甲](a.png)" }])
+      act(() => handle.current!.redo())
+      expect(view.state.doc.toString()).toContain("说明")
+      expect(view.state.doc.toString()).not.toContain("图片写入中")
+      act(() => handle.current!.redo())
+      expect(view.state.doc.toString()).toContain("补充")
+      expect(view.state.doc.toString()).toContain("![甲](a.png)")
+      act(() => handle.current!.undo())
+      act(() => handle.current!.undo())
+      expect(view.state.doc.toString()).toBe("正文")
     })
 
     it("写失败时就地把占位换成失败说明并保留 alt，不留一句「写入中」", () => {
@@ -354,11 +434,11 @@ describe("MarkdownEditor", () => {
       expect(before).toContain("示意图（图片写入中…）")
     })
 
-    it("宿主不受理时把占位还原成「无法导入」，不留孤儿占位", () => {
+    it.each([undefined, () => false])("宿主未提供或拒绝写入时保留图文并标明无法导入（%s）", (onInsertFiles) => {
       const image = new File(["png"], "本地图片.png", { type: "image/png" })
       // onInsertFiles 返回 false = 只读/库不支持写附件：占位必须自己收拾干净，
       // 否则正文里留下一句永远不会兑现的「图片写入中…」。
-      mount(<MarkdownEditor onChange={() => {}} onInsertFiles={() => false} value="正文" />)
+      mount(<MarkdownEditor onChange={() => {}} onInsertFiles={onInsertFiles} value="正文" />)
       act(() => { editorView().contentDOM.dispatchEvent(pasteEvent({ files: [image], html: '<p>文字 A</p><p><img src="file:///tmp/a.png" alt="示意图"></p>' })) })
 
       const doc = editorView().state.doc.toString()
@@ -431,9 +511,13 @@ describe("MarkdownEditor", () => {
     const onChange = vi.fn()
     const onInsertFiles = vi.fn()
     mount(<MarkdownEditor onChange={onChange} onInsertFiles={onInsertFiles} ref={handle} value="原文" />)
+    const pending = handle.current!.captureInsertion()!
     await act(async () => { expect(await handle.current!.pasteAtSelection()).toBe(true) })
     expect(onChange).toHaveBeenLastCalledWith("网页正文原文", expect.anything())
     expect(onInsertFiles).not.toHaveBeenCalled()
+    // 菜单粘入的文字也在先前发起的截图之后。
+    act(() => { pending.insert("![图](a.png)\n") })
+    expect(editorView().state.doc.toString()).toBe("![图](a.png)\n网页正文原文")
     Reflect.deleteProperty(navigator, "clipboard")
   })
 
@@ -502,6 +586,40 @@ describe("MarkdownEditor", () => {
     view.destroy()
   })
 
+  it("组合阶段的系统历史和快捷键不会越过候选词撤销正文", () => {
+    mount(<MarkdownEditor onChange={() => {}} value="原文" />)
+    const view = editorView()
+    act(() => {
+      view.dispatch({ changes: { from: 2, insert: "A" }, userEvent: "input.type" })
+      view.contentDOM.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }))
+      view.contentDOM.dispatchEvent(new InputEvent("beforeinput", { inputType: "historyUndo", bubbles: true, cancelable: true }))
+      view.contentDOM.dispatchEvent(new KeyboardEvent("keydown", { key: "z", ctrlKey: true, bubbles: true, cancelable: true }))
+    })
+    expect(view.state.doc.toString()).toBe("原文A")
+    act(() => {
+      view.contentDOM.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }))
+      view.contentDOM.dispatchEvent(new InputEvent("beforeinput", { inputType: "historyUndo", bubbles: true, cancelable: true }))
+    })
+    expect(view.state.doc.toString()).toBe("原文")
+  })
+
+  it.each(["delete.cut", "input.paste"])("%s 后紧接着输入时可以单独撤销并重做", (userEvent) => {
+    const handle = createRef<MarkdownEditorHandle>()
+    mount(<MarkdownEditor ref={handle} onChange={() => {}} value="甲乙" />)
+    const view = editorView()
+    const insert = userEvent === "delete.cut" ? "" : "丙"
+    act(() => {
+      view.dispatch({ changes: { from: 1, to: 2, insert }, userEvent })
+      view.dispatch({ changes: { from: view.state.doc.length, insert: "续写" }, userEvent: "input.type" })
+      handle.current!.undo()
+    })
+    expect(view.state.doc.toString()).toBe("甲" + insert)
+    act(() => handle.current!.undo())
+    expect(view.state.doc.toString()).toBe("甲乙")
+    act(() => handle.current!.redo())
+    expect(view.state.doc.toString()).toBe("甲" + insert)
+  })
+
   it("工具栏复制与剪切使用同一份带 Markdown 前缀的选区文本", async () => {
     const handle = createRef<MarkdownEditorHandle>()
     const writeText = vi.fn().mockResolvedValue(undefined)
@@ -520,6 +638,28 @@ describe("MarkdownEditor", () => {
     act(() => { handle.current!.undo() })
     expect(editorView().state.doc.toString()).toBe("- 第一项\n- 第二项")
     Reflect.deleteProperty(navigator, "clipboard")
+  })
+
+  it.each(["剪切", "粘贴"])("菜单%s等待授权时开始中文组词，不改写选区", async (action) => {
+    const handle = createRef<MarkdownEditorHandle>()
+    let finish!: () => void
+    const pending = new Promise<void>((resolve) => { finish = resolve })
+    const clipboard = { writeText: () => pending, readText: async () => { await pending; return "新文字" } }
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: clipboard })
+    mount(<MarkdownEditor compact onChange={() => {}} ref={handle} value="保留选区" />)
+    const view = editorView()
+    try {
+      act(() => { view.dispatch({ selection: { anchor: 0, head: 2 } }) })
+      const done = action === "剪切" ? handle.current!.cutSelection() : handle.current!.pasteAtSelection()
+      act(() => { view.contentDOM.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })) })
+      finish()
+      await expect(done).resolves.toBe(false)
+      expect(view.state.doc.toString()).toBe("保留选区")
+      expect(view.state.selection.main).toMatchObject({ from: 0, to: 2 })
+    } finally {
+      act(() => { view.contentDOM.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })) })
+      Reflect.deleteProperty(navigator, "clipboard")
+    }
   })
 
   it("工具栏复制与剪切支持多个选区并按同一批范围删除", async () => {
@@ -786,7 +926,30 @@ describe("MarkdownEditor", () => {
     act(() => { handle.current!.findText("code") })
     await act(async () => { expect(await handle.current!.pasteAtSelection()).toBe(false) })
     expect(onInsertFiles).not.toHaveBeenCalled()
-    expect(onPasteError).toHaveBeenCalledWith("代码范围内不能插入图片")
+    expect(onPasteError).toHaveBeenCalledWith("代码范围内不能插入图片，请移到正文后再粘贴")
+    Reflect.deleteProperty(navigator, "clipboard")
+  })
+
+  it.each([false, true])("在代码块选区粘贴截图保留代码并提示（事件需读剪贴板：%s）", async (emptyEvent) => {
+    const image = new File(["png"], "截图.png", { type: "image/png" })
+    const read = vi.fn().mockResolvedValue([{ types: ["image/png"], getType: () => Promise.resolve(image) }])
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { read } })
+    const handle = createRef<MarkdownEditorHandle>()
+    const onInsertFiles = vi.fn()
+    const onPasteError = vi.fn()
+    const code = ["```js", "const a = 1", "```"].join("\n")
+    mount(<MarkdownEditor onChange={() => {}} onInsertFiles={onInsertFiles} onPasteError={onPasteError} ref={handle} value={code} />)
+    act(() => { handle.current!.findText("const") })
+    const view = editorView()
+    const selection = view.state.selection
+    const event = pasteEvent(emptyEvent ? {} : { files: [image] })
+    await act(async () => { view.contentDOM.dispatchEvent(event) })
+    expect(event.defaultPrevented).toBe(true)
+    expect(read).toHaveBeenCalledTimes(emptyEvent ? 1 : 0)
+    expect(onPasteError).toHaveBeenCalledWith("代码范围内不能插入图片，请移到正文后再粘贴")
+    expect(onInsertFiles).not.toHaveBeenCalled()
+    expect(view.state.doc.toString()).toBe(code)
+    expect(view.state.selection.eq(selection)).toBe(true)
     Reflect.deleteProperty(navigator, "clipboard")
   })
 
@@ -853,6 +1016,26 @@ describe("MarkdownEditor", () => {
 
   // 附件书签（captureInsertion → 异步完成后 insert）的行为约定，逐条对应审计场景。
   describe("附件插入书签", () => {
+    it.each([false, true])("连续粘贴两张截图后继续打字，保持操作顺序和光标（写入中续写=%s）", (typeWhileWriting) => {
+      const handle = createRef<MarkdownEditorHandle>()
+      const pending: BookmarkInsertion[] = []
+      const onInsertFiles = () => { pending.push(handle.current!.captureInsertion()!) }
+      mount(<MarkdownEditor onChange={() => {}} onInsertFiles={onInsertFiles} ref={handle} value="" />)
+      const view = editorView()
+      const typeText = () => view.dispatch(view.state.replaceSelection("继续写"), { userEvent: "input.type" })
+      act(() => {
+        for (const name of ["甲", "乙"]) {
+          view.contentDOM.dispatchEvent(pasteEvent({ files: [new File(["png"], name + ".png", { type: "image/png" })] }))
+        }
+        if (typeWhileWriting) typeText()
+        pending[0].insert("![甲](a.png)\n")
+        pending[1].insert("![乙](b.png)\n")
+        if (!typeWhileWriting) typeText()
+      })
+      expect(view.state.doc.toString()).toBe("![甲](a.png)\n![乙](b.png)\n继续写")
+      expect(view.state.selection.main.head).toBe(view.state.doc.length)
+    })
+
     it.each(["cursor", "drop"] as const)("排队中的附件保留发起位置（%s），随正文变化映射且不抢新光标", async (mode) => {
       const handle = createRef<MarkdownEditorHandle>()
       const original = "开头\n\n目标段落\n\n结尾"
@@ -974,6 +1157,25 @@ describe("MarkdownEditor", () => {
       act(() => { expect(insertion.insert("![图](x.png)\n")).toBe(true) })
       act(() => { handle.current!.undo() })
       expect(editorView().state.doc.toString()).toBe("正文新")
+    })
+
+    it("图片刚插入就续写，撤销先退文字，再退图片，重做顺序相同", () => {
+      const handle = createRef<MarkdownEditorHandle>()
+      mount(<MarkdownEditor onChange={() => {}} ref={handle} value="" />)
+      const view = editorView()
+      const image = "![图](image.png)\n"
+      act(() => {
+        handle.current!.captureInsertion()!.insert(image)
+        view.dispatch(view.state.replaceSelection("说明"), { userEvent: "input.type" })
+      })
+      act(() => handle.current!.undo())
+      expect(view.state.doc.toString()).toBe(image)
+      act(() => handle.current!.undo())
+      expect(view.state.doc.toString()).toBe("")
+      act(() => handle.current!.redo())
+      expect(view.state.doc.toString()).toBe(image)
+      act(() => handle.current!.redo())
+      expect(view.state.doc.toString()).toBe(image + "说明")
     })
 
     it("同一个书签只能落笔一次，迟到的重复回调不会重复插入", () => {
@@ -1316,6 +1518,35 @@ describe("MarkdownEditor", () => {
   })
 
   describe("异步附件不写入已切走的笔记", () => {
+    it("长笔记等待图片时，短笔记的输入正常保存，返回后图片仍落在原处", () => {
+      const handle = createRef<MarkdownEditorHandle>()
+      const onChange = vi.fn()
+      const note = (key: string, value: string) => <MarkdownEditor onChange={onChange} ref={handle} sessionKey={key} storageKey={key} value={value} />
+      const original = "第一篇笔记的前段和后段"
+      const { rerender } = mountWithRerender(note("a", original))
+      const position = original.indexOf("后段")
+      const insertion = handle.current!.captureInsertion(position)!
+
+      rerender(note("b", "乙"))
+      onChange.mockClear()
+      act(() => { editorView().dispatch({ changes: { from: 1, insert: "续写" }, userEvent: "input.type" }) })
+      expect(onChange).toHaveBeenCalledWith("乙续写", expect.anything())
+      rerender(note("a", original))
+      act(() => { expect(insertion.insert("![图](a.png)\n")).toBe(true) })
+      expect(editorView().state.doc.toString()).toContain("![图](a.png)\n后段")
+    })
+
+    it("切回时原笔记已被改写，图片不会插到旧光标对应的新文字里", () => {
+      const handle = createRef<MarkdownEditorHandle>()
+      const note = (key: string, value: string) => <MarkdownEditor onChange={() => {}} ref={handle} sessionKey={key} value={value} />
+      const { rerender } = mountWithRerender(note("a", "第一段文字"))
+      const insertion = handle.current!.captureInsertion(2)!
+      rerender(note("b", "第二篇"))
+      rerender(note("a", "完全不同的新正文"))
+      expect(insertion.insert("![图](a.png)\n")).toBe(false)
+      expect(editorView().state.doc.toString()).toBe("完全不同的新正文")
+    })
+
     it("书签属于切换前的笔记时拒绝插入", () => {
       const handle = createRef<MarkdownEditorHandle>()
       const { rerender } = mountWithRerender(

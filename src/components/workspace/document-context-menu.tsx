@@ -36,9 +36,13 @@ export function DocumentContextMenu(props: Props) {
     // 复制只读取已有选区；只读正文重新聚焦时浏览器可能折叠原生选区。
     if (action !== "copy") restore()
     const editor = editorRef.current
-    const done = action === "copy" ? await editor?.copySelection()
-      : action === "cut" ? await editor?.cutSelection() : await editor?.pasteAtSelection()
-    if (!done) setHint(action === "paste" ? "无法读取剪贴板，请使用 ⌘V / Ctrl+V 粘贴" : "操作失败，请使用键盘快捷键")
+    if (action === "paste") {
+      // 编辑器会报告具体原因；等待时切走笔记则安静取消。
+      await editor?.pasteAtSelection()
+      return
+    }
+    const done = action === "copy" ? await editor?.copySelection() : await editor?.cutSelection()
+    if (!done) setHint("操作失败，请使用键盘快捷键")
   }
   if (props.disabled) return children
   // 手机端不挂 Radix 触发器：它的指针长按在 pointerType 非鼠标时按住 700ms 会自己弹菜单，

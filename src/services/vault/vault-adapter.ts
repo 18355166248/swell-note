@@ -65,6 +65,8 @@ export class VaultConflictError extends Error {
   }
 }
 
+export type DirectoryCopyRevisions = Map<string, { source: string; target: string }>
+
 export interface VaultAdapter {
   readonly displayName: string
   readonly cacheIdentity: string
@@ -79,7 +81,7 @@ export interface VaultAdapter {
   createDirectory?(path: string): Promise<void>
   deleteDirectory?(path: string): Promise<void>
   listDirectories?(): Promise<string[]>
-  moveDirectory?(path: string, targetPath: string, operationId?: string): Promise<void>
+  moveDirectory?(path: string, targetPath: string, operationId?: string): Promise<void | DirectoryCopyRevisions>
   completeDirectoryMove?(targetPath: string, operationId: string): Promise<void>
   openSourceFile?(path: string): Promise<void>
   createBinaryFile?(path: string, data: Uint8Array, mimeType?: string): Promise<VaultCreateResult>

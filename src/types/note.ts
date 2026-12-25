@@ -25,7 +25,8 @@ export type Note = {
   baseContent?: string
   mergeConflictCount?: number
   searchText?: string
-  outgoingLinks?: string[]
+  // 旧双链按标题匹配，标准 Markdown 链接保留相对于来源笔记的原始路径。
+  outgoingLinks?: (string | { href: string })[]
   contentLoaded?: boolean
   contentCached?: boolean
   draft?: boolean

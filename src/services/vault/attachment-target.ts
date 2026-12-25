@@ -86,6 +86,11 @@ export function resolveAttachmentFallback({
   // 清理和追加必须基于同一份最新正文，并作为一次更新提交，避免旧快照覆盖前一次清理。
   const before = content(note.id)
   const cleaned = dropLeftoverPlaceholders(before, leftover)
-  replaceContent(note.id, markdown ? appendBlockMarkdown(cleaned, markdown) : cleaned)
-  return { placed: true, notice: `「${note.title}」编辑器已切换，附件追加到了笔记末尾` }
+  // 取消排队的图片只需清理占位。用户已手动删掉占位时，也无需再生成一次笔记修改。
+  if (!markdown) {
+    if (cleaned !== before) replaceContent(note.id, cleaned)
+    return { placed: true, notice: "" }
+  }
+  replaceContent(note.id, appendBlockMarkdown(cleaned, markdown))
+  return { placed: true, notice: `附件已追加到「${note.title}」的笔记末尾` }
 }

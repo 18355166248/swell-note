@@ -309,6 +309,21 @@ describe("markdown live preview", () => {
       } finally { view.destroy() }
     })
 
+    it("原样保存说明保留引用式源码、关闭表单并归还按钮焦点", async () => {
+      const original = "正文\n\n![旧图][图标]\n\n[图标]: a.png"
+      const view = await createImageView(original)
+      try {
+        const trigger = toolButton(view, "说明")
+        trigger.click()
+        expect(view.dom.querySelector(".cm-md-image-form")).not.toBeNull()
+        toolButton(view, "保存说明").click()
+        expect(view.dom.querySelector(".cm-md-image-form")).toBeNull()
+        expect(document.activeElement).toBe(trigger)
+        expect(view.state.doc.toString()).toBe(original)
+        expect(undo(view)).toBe(false)
+      } finally { view.destroy() }
+    })
+
     it("取消更换或按 Esc 后把焦点归还更换按钮", async () => {
       const view = await createImageView()
       const replaceButton = toolButton(view, "更换")

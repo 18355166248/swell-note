@@ -61,7 +61,7 @@ import { lazyWithRetry } from "@/lib/lazy-with-retry"
 import { useStableCallback } from "@/lib/use-stable-callback"
 import type { AttachmentQueue, AttachmentQueueSlotInput } from "@/services/vault/attachment-queue"
 import { attachmentEditorKey } from "@/services/vault/attachment-target"
-import { AttachmentQueuePanel, useAttachmentQueue } from "@/components/workspace/attachment-queue-panel"
+import { AttachmentFeedback, AttachmentQueuePanel, useAttachmentQueue } from "@/components/workspace/attachment-queue-panel"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -101,7 +101,7 @@ import {
   type VaultFolder,
 } from "@/services/search/vault-folders"
 import { buildNotePreview } from "@/services/markdown/note-preview"
-import { normalizeNoteTarget } from "@/services/search/note-index"
+import { findBacklinks } from "@/services/search/note-index"
 import { openExternalUrl } from "@/services/open-external-url"
 import { HighlightedText, useSearchMatch } from "@/components/workspace/note-search-match"
 import { countWords, estimateReadingMinutes } from "@/services/markdown/note-stats"
@@ -1991,7 +1991,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
   const assetScope = `${activeCacheId ?? "session"}:${noteRenderIdentity}`
   // 同步上传使用固定快照；期间的新输入由 App 记录到来源库工作副本。
   const isCanvas = note.format === "canvas"
-  const isExcalidraw = isExcalidrawMarkdown(note.content)
+  const isExcalidraw = useMemo(() => isExcalidrawMarkdown(note.content), [note.content])
   const isSpecialPreview = isCanvas || isExcalidraw
   const webDavNote = note.source === "webdav"
   const fileReadOnly = isCanvas || (note.readOnly ?? webDavNote) || (syncing && webDavNote && !allowSyncEditing)
@@ -2058,14 +2058,24 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
     }
     setFindOpen(true)
   }, [findOpen, isSpecialPreview])
-  // 粘贴/插入时的即时错误（剪贴板读不到、代码块里不能插图等）。写入过程与结果不在这里，
-  // 它们属于队列，由 AttachmentQueuePanel 常驻展示——编辑区卸载也不该让它们消失。
+  // 剪贴板读取等入队前的错误只属于当前编辑器。写入与重试记录随 App 级队列保留。
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
+  const [attachmentHistory, setAttachmentHistory] = useState<{ batchId?: string } | null>(null)
+  const moreActionsRef = useRef<HTMLButtonElement>(null)
+  const attachmentHistoryOpener = useRef<HTMLButtonElement | null>(null)
+  const attachmentHistoryTitle = useRef<HTMLHeadingElement>(null)
+  const openAttachmentHistory = (opener: HTMLButtonElement | null, batchId?: string) => {
+    attachmentHistoryOpener.current = opener
+    setAttachmentHistory({ batchId })
+  }
+  useEffect(() => { setAttachmentError(null) }, [activeCacheId, note.id])
   const batches = useAttachmentQueue(attachmentQueue)
-  // 忙碌态看「这篇笔记是否还有批次在排队或写入」，而不是看本组件的某次 await：
-  // 队列可能正忙在别的笔记上，那时这个工具栏不该被锁住。
-  const attachmentBusy = batches.some((batch) => (batch.status === "queued" || batch.status === "writing")
-    && batch.target.editorSessionKey === (note.editorSessionKey ?? note.id))
+  // 库与笔记共同决定提示归属。历史面板仍能查看和恢复其他笔记发起的批次。
+  const editorSessionKey = note.editorSessionKey ?? note.id
+  const noteBatches = useMemo(() => batches.filter((batch) =>
+    batch.target.cacheId === activeCacheId && batch.target.editorSessionKey === editorSessionKey
+  ), [activeCacheId, batches, editorSessionKey])
+  const attachmentBusy = noteBatches.some((batch) => batch.status === "queued" || batch.status === "writing")
   useEffect(() => { setTagDialogOpen(false); setTagError(null) }, [note.id])
   const saveTags = () => {
     if (writeProtected || viewLocked || !note.contentLoaded || isSpecialPreview) return
@@ -2100,7 +2110,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
     if (isSpecialPreview) return null
     const words = countWords(note.content)
     if (words === 0) return null
-    return `${words} 字 · 约 ${estimateReadingMinutes(note.content)} 分钟`
+    return `${words} 字 · 约 ${estimateReadingMinutes(words)} 分钟`
   }, [isSpecialPreview, note.content])
   // 大纲扫描推迟到输入停顿后，固定侧栏也不能让长文每次按键都重新扫描全文。
   const outlineSource = useSettledContent(note.id, note.content)
@@ -2198,11 +2208,9 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
     }
     const trimmed = titleDraft.trim()
     if (!isVaultNote) return
-    if (!trimmed || trimmed === note.title) {
-      setTitleDraft(note.title)
-      return
-    }
-    onRenameNote(trimmed)
+    // 重名或写入失败时不能把草稿当作已生效的文件名。成功后由 note.title 更新。
+    setTitleDraft(note.title)
+    if (trimmed && trimmed !== note.title) onRenameNote(trimmed)
   }
 
   const handleFormat = useCallback((syntax: string) => {
@@ -2264,7 +2272,6 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
   const handleInsertFiles = useCallback((files: File[], position?: number, options?: { slots?: readonly AttachmentQueueSlotInput[] }) => {
     if (files.length === 0 || editorReadOnly || !canInsertAttachment) return false
     const targetNoteId = note.id
-    const editorSessionKey = note.editorSessionKey ?? note.id
     // 发起时那篇笔记对应的编辑器 sessionKey，与传给 MarkdownEditor 的完全相同
     // （两处都走 attachmentEditorKey，写法必须一致）。
     // 首次入队同步捕获；之后重试时可能已切笔记，必须继续携带原身份才能拒绝错误落点。
@@ -2279,16 +2286,15 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
         // 队列据此走「追加到原文末尾」的降级，而不是把引用写进当前打开的笔记。
         capture: ({ retry, reinsert, slots }) => editorRef.current?.captureAttachmentInsertion({
           ownerSessionKey,
-          // 重试时不再复用当初的数字偏移（它没有继续映射），改用原批次留下的占位令牌。
-          // 补插是用户的新操作，只取当前光标；不能复用第一次粘贴/拖入的数字坐标。
-          ...(reinsert ? {} : retry
-            ? { retrySlots: slots }
-            : { placeholders: options?.slots, position }),
+          // 图文混排重试用原占位令牌。截图、拖入和选文件没有占位，主动重试与补插一样取当前光标。
+          // 队列为每个失败项都返回一个槽位，不能把截图的 [null] 误当成丢失的富文本占位。
+          ...(retry && options?.slots ? { retrySlots: slots }
+            : retry || reinsert ? {} : { placeholders: options?.slots, position }),
         }) ?? null,
       },
     })
     return true
-  }, [activeCacheId, attachmentQueue, canInsertAttachment, editorReadOnly, note.editorSessionKey, note.id, note.title])
+  }, [activeCacheId, attachmentQueue, canInsertAttachment, editorReadOnly, editorSessionKey, note.id, note.title])
 
   const getWikiLinkSuggestions = useCallback(() => wikiLinkNotes
     .filter((candidate) => candidate.pendingOperation !== "delete" && Boolean(candidate.remotePath))
@@ -2454,7 +2460,8 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
       data-excalidraw={isExcalidraw}
       data-view-mode={isSpecialPreview ? "preview" : noteViewMode}
       onPointerDownCapture={compact ? (event) => {
-        dismissSelectionOriginRef.current = { at: event.timeStamp, x: event.clientX, y: event.clientY }
+        // 这次按下之前就有选区，才可能是在点别处取消。双击或长按刚选出的代码要保留给粘贴。
+        dismissSelectionOriginRef.current = hasSelection ? { at: event.timeStamp, x: event.clientX, y: event.clientY } : null
       } : undefined}
       onPointerUpCapture={compact && hasSelection ? (event) => {
         const origin = dismissSelectionOriginRef.current
@@ -2545,7 +2552,7 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
           ) : null}
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button aria-label="更多操作" size="icon-sm" variant="ghost"><MoreHorizontal /></Button>
+              <Button aria-label="更多操作" ref={moreActionsRef} size="icon-sm" variant="ghost"><MoreHorizontal /></Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               {!isSpecialPreview ? (
@@ -2579,10 +2586,11 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
                   重新加载源文件
                 </DropdownMenuItem>
               ) : null}
-              {note.remotePath && isExcalidrawMarkdown(note.content) ? (
+              {note.remotePath && isExcalidraw ? (
                 <DropdownMenuItem onClick={onOpenSourceFile}>打开 / 下载 Excalidraw 原始文件</DropdownMenuItem>
               ) : null}
               <DropdownMenuItem onClick={onExportNote}>导出笔记与附件包</DropdownMenuItem>
+              {batches.length > 0 && <DropdownMenuItem onSelect={() => openAttachmentHistory(moreActionsRef.current)}>附件记录</DropdownMenuItem>}
               {note.source === "webdav" && !isSpecialPreview ? <DropdownMenuItem onClick={() => { if (isSpecialPreview || fileReadOnly || editorRef.current?.commitDrafts()) setOfflineOpen(true) }}>准备当前笔记离线附件</DropdownMenuItem> : null}
               {!isSpecialPreview ? <DropdownMenuItem onClick={() => { if (isSpecialPreview || fileReadOnly || editorRef.current?.commitDrafts()) setDeliveryOpen(true) }}>导出 HTML / 打印</DropdownMenuItem> : null}
               <DropdownMenuItem onClick={() => setFocusMode((value) => !value)}>{focusMode ? "退出专注" : "专注写作"}</DropdownMenuItem>
@@ -2613,14 +2621,18 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
       {saveState.status === "conflict" ? (
         <div className="sync-conflict-banner" role="alert">
           <div>
-            <strong>云端版本已变化</strong>
+            <strong>{webDavNote ? "云端版本已变化" : "本地文件已被其他程序修改"}</strong>
             <span>{saveState.message ?? note.syncError ?? (note.mergeConflictCount
               ? `合并稿仍有 ${note.mergeConflictCount} 处重叠修改；编辑标记后可保留本地版本。`
               : "本地修改仍然安全保留，可先尝试合并两台设备的修改。")}</span>
           </div>
-          <Button onClick={() => onResolveConflict("merge")} size="sm">合并修改</Button>
-          <Button onClick={() => onResolveConflict("local")} size="sm" variant="outline">保留本地版本</Button>
-          <Button onClick={() => onResolveConflict("remote")} size="sm" variant="outline">采用云端版本</Button>
+          {webDavNote ? (
+            <>
+              <Button onClick={() => onResolveConflict("merge")} size="sm">合并修改</Button>
+              <Button onClick={() => onResolveConflict("local")} size="sm" variant="outline">保留本地版本</Button>
+              <Button onClick={() => onResolveConflict("remote")} size="sm" variant="outline">采用云端版本</Button>
+            </>
+          ) : null}
         </div>
       ) : null}
 
@@ -2716,19 +2728,6 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
         </div>
       ) : null}
 
-      {attachmentError ? (
-        <p className="attachment-error" role="alert">{attachmentError}</p>
-      ) : null}
-      {/* 队列面板挂在编辑区内部但仍然只读队列状态：批次写完后切走笔记、切阅读态，
-          这些记录会随编辑区一起卸载（用户回来时队列本身还在 App 里，不会丢）。 */}
-      <AttachmentQueuePanel
-        batches={batches}
-        onCancel={(batchId) => attachmentQueue.cancel(batchId)}
-        onDismiss={(batchId) => attachmentQueue.dismiss(batchId)}
-        onReinsert={(batchId) => attachmentQueue.reinsert(batchId)}
-        onRetry={(batchId) => attachmentQueue.retry(batchId)}
-        references={(batchId) => attachmentQueue.references(batchId)}
-      />
       {isExcalidraw ? (
         <div className="excalidraw-workspace">
           <Suspense fallback={<EditorLoadingState label="Excalidraw 画布" />}>
@@ -2844,16 +2843,19 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
                 */}
                 <MarkdownEditor
                   compact={compact}
-                  sessionKey={attachmentEditorKey(activeCacheId, note.editorSessionKey ?? note.id)}
+                  sessionKey={attachmentEditorKey(activeCacheId, editorSessionKey)}
                   revision={note.revision}
                   onHistoryChange={(undo, redo) => setHistoryState((current) => current.undo === undo && current.redo === redo ? current : { undo, redo })}
                   onEditingTargetChange={setEditingTable}
                   onFormatStateChange={setFormatState}
                   getWikiLinkSuggestions={getWikiLinkSuggestions}
-                  onChange={(content) => onUpdateNote({
-                    content,
-                    preview: buildNotePreview(content, note.format),
-                  })}
+                  onChange={(content, update) => {
+                    // 继续输入后收起上次的剪贴板提示。异步附件回写不代表用户已处理提示。
+                    if (attachmentError && update?.transactions.some((tr) => tr.docChanged && !tr.isUserEvent("input.attachment"))) {
+                      setAttachmentError(null)
+                    }
+                    onUpdateNote({ content, preview: buildNotePreview(content, note.format) })
+                  }}
                   onCursorChange={(line, column) => setCursorPosition({ column, line })}
                   onInsertFiles={canInsertAttachment ? handleInsertFiles : undefined}
                   onPasteError={setAttachmentError}
@@ -2898,6 +2900,16 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
       </aside>}
       </div>}
 
+      <AttachmentFeedback
+        batches={noteBatches}
+        error={attachmentError}
+        onClearError={() => {
+          setAttachmentError(null)
+          // 键盘激活关闭按钮时它将被卸载，把输入还给正文；指针点击保留原来的焦点。
+          if (document.activeElement?.closest(".attachment-feedback")) editorRef.current?.focus()
+        }}
+        onOpen={openAttachmentHistory}
+      />
       {/* 只读笔记没有格式工具栏，选区操作仍需要独立一条（复制/全选可用）；
           可编辑时选区操作并入格式栏同一行，不再额外堆叠 46px。 */}
       {compact && !isSpecialPreview && editorReadOnly ? hasSelection ? (
@@ -2937,6 +2949,34 @@ const NoteEditor = memo(function NoteEditor({ active = true, activeCacheId, allo
           ) : null}
         </footer>
       ) : null}
+      <Dialog open={attachmentHistory !== null} onOpenChange={(open) => { if (!open) setAttachmentHistory(null) }}>
+        <DialogContent aria-describedby={undefined} className="attachment-history-dialog" onOpenAutoFocus={(event) => {
+          // 默认首个按钮可能是取消或移除，打开后再按一次回车不应丢掉恢复入口。
+          event.preventDefault()
+          attachmentHistoryTitle.current?.focus({ preventScroll: true })
+        }} onCloseAutoFocus={(event) => {
+          event.preventDefault()
+          const article = editorArticleRef.current
+          if (!active || !article?.isConnected || article.closest("[inert]")) return
+          // 重试成功会移除底部入口。仍在当前页时回到正文，其余情况还给打开记录的按钮。
+          const opener = attachmentHistoryOpener.current
+          if (opener && article.contains(opener)) opener.focus({ preventScroll: true })
+          else editorRef.current?.focus()
+        }}>
+          <DialogHeader><DialogTitle className="outline-none" ref={attachmentHistoryTitle} tabIndex={-1}>附件记录</DialogTitle></DialogHeader>
+          {batches.length ? (
+            <AttachmentQueuePanel
+              batches={batches}
+              onCancel={attachmentQueue.cancel}
+              onDismiss={attachmentQueue.dismiss}
+              onReinsert={attachmentQueue.reinsert}
+              onRetry={attachmentQueue.retry}
+              preferredBatchId={attachmentHistory?.batchId}
+              references={attachmentQueue.references}
+            />
+          ) : <p className="text-sm text-muted-foreground">暂无附件记录</p>}
+        </DialogContent>
+      </Dialog>
       <NoteDeliveryDialog open={deliveryOpen} onOpenChange={setDeliveryOpen} content={note.content} title={note.title} documentKey={assetScope} readAsset={onResolveAsset} />
       <NoteOfflineDialog open={offlineOpen} onOpenChange={setOfflineOpen} content={note.content} documentKey={assetScope} readAsset={onResolveAsset} />
       <NoteVersionHistoryDialog
@@ -3340,10 +3380,7 @@ function MobileRouteEntryPage({ active, backLabel, canGoBack, entry, navigationO
       : viewed
     return sortNotes(searched, noteSort)
   }, [boundProps.notes, descriptor.screen, entryNativeSearchPaths, includeNestedFolderNotes, libraryView, liveProps.allNotes, normalizedEntryQuery, noteSort, selectedFolder, selectedTag])
-  const noteTarget = routeNote ? normalizeNoteTarget(routeNote.title) : ""
-  const backlinks = routeNote && noteTarget
-    ? liveProps.allNotes.filter((note) => note.id !== routeNote.id && note.outgoingLinks?.includes(noteTarget))
-    : []
+  const backlinks = useMemo(() => findBacklinks(liveProps.allNotes, routeNote), [liveProps.allNotes, routeNote])
   const fallback = getMobileRouteFallback(descriptor)
   const resolveRouteAsset = useCallback((source: string) => routeNote
     ? liveProps.onResolveAssetForNote(routeNote.id, source)

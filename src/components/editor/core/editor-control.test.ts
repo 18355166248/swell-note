@@ -165,6 +165,23 @@ describe("EditorControl composition 保护", () => {
     control.getView().contentDOM.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }))
   }
 
+  it("组合期间不允许命令撤销或重做，确认后保留两侧历史", () => {
+    const control = createControl()
+    control.dispatch({ changes: { from: 0, insert: "甲" }, userEvent: "input.type" })
+    beginComposition(control)
+    control.dispatchCommand({ type: "history.undo" })
+    expect(control.getDocument()).toBe("甲")
+    endComposition(control)
+    control.undo()
+    expect(control.getDocument()).toBe("")
+    beginComposition(control)
+    control.redo()
+    expect(control.getDocument()).toBe("")
+    endComposition(control)
+    control.redo()
+    expect(control.getDocument()).toBe("甲")
+  })
+
   it("组合期间的旧 value 回写不覆盖 IME 已提交的最终正文", () => {
     const control = createControl({ doc: "拼音", identity: identity("a") })
     beginComposition(control)

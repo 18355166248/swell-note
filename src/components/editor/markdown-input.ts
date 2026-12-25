@@ -1,7 +1,7 @@
-import { copyLineDown, copyLineUp, indentLess, indentMore, moveLineDown, moveLineUp } from "@codemirror/commands"
+import { copyLineDown, copyLineUp, indentLess, indentMore, isolateHistory, moveLineDown, moveLineUp } from "@codemirror/commands"
 import { deleteMarkupBackward, insertNewlineContinueMarkup, markdownLanguage } from "@codemirror/lang-markdown"
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language"
-import { type ChangeSpec, EditorSelection, type EditorState, Prec, type Transaction } from "@codemirror/state"
+import { type ChangeSpec, EditorSelection, EditorState, Prec, type Transaction } from "@codemirror/state"
 import { EditorView, keymap } from "@codemirror/view"
 
 // 选中文字后直接敲这些成对标记，就用它包裹选区而不是把选中的文字替换掉。
@@ -152,13 +152,24 @@ const markdownInputKeymap = Prec.high(
 )
 
 const markdownWrapInput = EditorView.inputHandler.of((view, _from, _to, text) => {
-  if (text.length !== 1 || !WRAP_MARKERS.has(text)) return false
+  if (view.compositionStarted || text.length !== 1 || !WRAP_MARKERS.has(text)) return false
   return wrapSelection(view, text)
+})
+
+// 拼音开始时与前文断开，候选更新仍由 CodeMirror 合并在同一笔里。
+// 每次更新后都划出边界，兼容 compositionend 之后才送达的最后一次改字。
+const separateInputHistory = EditorState.transactionExtender.of((tr) => {
+  if (!tr.docChanged) return null
+  if (tr.isUserEvent("input.type.compose.start") || tr.isUserEvent("input.paste") || tr.isUserEvent("delete.cut")) {
+    return { annotations: isolateHistory.of("full") }
+  }
+  if (tr.isUserEvent("input.type.compose")) return { annotations: isolateHistory.of("after") }
+  return null
 })
 
 // 把 Markdown 手感相关的按键增强打包：列表续写、结构缩进、选区包裹。
 export function markdownInputEnhancements() {
-  return [markdownInputKeymap, markdownWrapInput]
+  return [markdownInputKeymap, markdownWrapInput, separateInputHistory]
 }
 
 // 加粗 / 斜体 / 删除线 / 行内代码共用一套「按语义作用范围」的规则，正文 CodeMirror

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test"
+import { capabilityContent, seedCapabilityNote } from "./editor-capability-seed"
 
 // 粘贴路径的界面验证：富文本转 Markdown 的转义收敛、纯文本入口、以及粘贴后能按原文搜索。
 // 种子数据是独立的离线 vault，不触碰真实笔记。
@@ -169,4 +170,29 @@ test.describe("粘贴", () => {
     expect(text).toContain("原样星号文字")
     expect(text).not.toContain("加粗内容")
   })
+})
+
+test("粘贴 Windows 多行纯文本后光标位于插入末尾，文末与行中都能续写", async ({ page }) => {
+  const errors: string[] = []
+  page.on("pageerror", error => errors.push(error.message))
+  await seedCapabilityNote(page, "原文")
+  const editor = page.locator(".note-editor:visible .cm-content")
+  const paste = () => editor.evaluate((node) => {
+    const transfer = new DataTransfer()
+    transfer.setData("text/plain", "甲\r\n乙\r\n丙")
+    const mac = /Mac/.test(navigator.platform)
+    node.dispatchEvent(new KeyboardEvent("keydown", {
+      bubbles: true, cancelable: true, key: "V", code: "KeyV", keyCode: 86, ctrlKey: !mac, metaKey: mac, shiftKey: true,
+    }))
+    node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }))
+  })
+  await editor.press("ControlOrMeta+End")
+  await paste()
+  await page.keyboard.insertText("尾")
+  await expect.poll(() => capabilityContent(page)).toBe("原文甲\n乙\n丙尾")
+  await page.keyboard.press("ArrowLeft")
+  await paste()
+  await page.keyboard.insertText("中")
+  await expect.poll(() => capabilityContent(page)).toBe("原文甲\n乙\n丙甲\n乙\n丙中尾")
+  expect(errors).toEqual([])
 })

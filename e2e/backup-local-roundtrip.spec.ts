@@ -126,6 +126,8 @@ test("本地库从应用导出 ZIP 并恢复到空库后逐文件一致", async 
   await page.goto("/#/notes")
   await page.getByRole("button", { name: "更多笔记库操作" }).click()
   await page.getByRole("menuitem", { name: "打开本地笔记库" }).click()
+  // 切库完成时会清除上一库的恢复预览，等目标库就绪后再导入 ZIP。
+  await expect(page.getByRole("button", { name: "切换笔记库，当前为本地 · 空白目标库" })).toBeVisible()
   await page.goto("/#/settings/storage")
   await page.locator('input[type="file"][accept*=".swell.zip"]').setInputFiles({
     buffer: Buffer.from(archive), mimeType: "application/zip", name: "roundtrip.swell.zip",

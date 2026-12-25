@@ -7,9 +7,9 @@ import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffec
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown"
 import { syntaxTree, foldGutter, unfoldAll, codeFolding } from "@codemirror/language"
 import { languages } from "@codemirror/language-data"
-import { undoDepth, redoDepth } from "@codemirror/commands"
-import { EditorSelection, type EditorState, type Extension, type SelectionRange } from "@codemirror/state"
-import { Direction, EditorView, type DecorationSet, type ViewUpdate, lineNumbers } from "@codemirror/view"
+import { invertedEffects, isolateHistory, redo, undo, undoDepth, redoDepth } from "@codemirror/commands"
+import { Annotation, type ChangeSet, EditorSelection, StateEffect, Transaction, type EditorState, type Extension, type SelectionRange } from "@codemirror/state"
+import { Direction, EditorView, type DecorationSet, type ViewUpdate, keymap, lineNumbers } from "@codemirror/view"
 
 import { writeClipboardText } from "@/services/clipboard/clipboard-text"
 import { collectClipboardFiles, readClipboardContent, readClipboardEvent, validateClipboardFiles } from "@/services/clipboard/clipboard-content"
@@ -19,14 +19,15 @@ import { EditorControl } from "./core/editor-control"
 import type { EditorExtensionContext } from "./core/create-editor"
 import type { EditorSettings } from "./core/editor-types"
 import { editorSessionStore, sessionFields } from "./editor-session"
-import { bottomOverlayHeight, scrollCursorIntoView } from "./cursor-visibility"
+import { bottomOverlayHeight, cursorRectAt, scrollCursorIntoView, scrollElementIntoVisibleBand } from "./cursor-visibility"
 import { applyLinkTarget, detectFormatState, focusExistingLinkUrl, linkInsertion, linkTargetAt, linkTargetInText, removeLinkTarget, type EditorFormatState, type EditorLinkTarget, type InlineMarkKind, markdownInputEnhancements, toggleBlockFormat, toggleInlineMark, wrapSelectionAsLink } from "./markdown-input"
 import { createClipboardImageCoverage, htmlToMarkdown, isInlineMarkdownFragment, shouldInsertClipboardImageFiles, type HtmlImagePlaceholder } from "./html-to-markdown"
 import type {
   AttachmentQueueInsertion,
+  AttachmentQueuePlacementOutcome,
   AttachmentQueueSlot,
 } from "@/services/vault/attachment-queue"
-import { buildLivePreviewDecorationsForRanges, markdownLivePreviewBase, markdownTableEditing, type EditorLinkTap, type LivePreviewOptions } from "./live-preview"
+import { buildLivePreviewDecorationsForRanges, markdownLivePreviewBase, markdownLivePreviewPlugin, markdownTableEditing, type EditorLinkTap, type LivePreviewOptions } from "./live-preview"
 import type { EmbeddedWikiNoteResult } from "./markdown-preview"
 import { wikiLinkCompletion, type WikiLinkSuggestion } from "./wiki-link-completion"
 import { ImageZoomOverlay } from "./image-zoom"
@@ -214,24 +215,29 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     useLayoutEffect(() => {
       const host = hostRef.current
       if (!host) return
-      const runCellHistory = (event: Event, forward: boolean) => {
-        if (!(event.target instanceof HTMLElement) || !event.target.closest(".cm-md-table-cell-input")) return
+      const runHistory = (event: InputEvent | KeyboardEvent, forward: boolean) => {
         const view = controlRef.current?.getView()
-        if (!view || view.state.readOnly || controlRef.current?.isComposing()) return
+        if (!view || !(event.target instanceof HTMLElement)) return
+        if (event.isComposing || controlRef.current?.isComposing() || event instanceof KeyboardEvent && event.keyCode === 229) {
+          // 正文的默认历史处理器也监听 beforeinput。候选未确认时不要让它撤销前一次输入，
+          // 单元格与图片表单仍由各自的原生输入框处理。
+          if (event.target === view.contentDOM) event.stopPropagation()
+          return
+        }
+        if (view.state.readOnly || !event.target.closest(".cm-md-table-cell-input")) return
         // 单元格 textarea 的原生历史在 Tab 提交后就断了；系统撤销与快捷键必须和工具栏走同一份正文历史。
         event.preventDefault()
         event.stopPropagation()
         tableHistory.run(forward)
       }
       const keydown = (event: KeyboardEvent) => {
-        if (event.isComposing || event.keyCode === 229 || event.altKey || !(event.metaKey || event.ctrlKey)) return
+        if (event.altKey || !(event.metaKey || event.ctrlKey)) return
         const key = event.key.toLowerCase()
-        if (key === "z" || key === "y") runCellHistory(event, key === "y" || event.shiftKey)
+        if (key === "z" || key === "y") runHistory(event, key === "y" || event.shiftKey)
       }
       const beforeinput = (event: InputEvent) => {
         // iOS 系统撤销可能只发 beforeinput、不发键盘事件；中文候选词期间仍交给输入法。
-        if (event.isComposing) return
-        if (event.inputType === "historyUndo" || event.inputType === "historyRedo") runCellHistory(event, event.inputType === "historyRedo")
+        if (event.inputType === "historyUndo" || event.inputType === "historyRedo") runHistory(event, event.inputType === "historyRedo")
       }
       host.addEventListener("keydown", keydown, true)
       host.addEventListener("beforeinput", beforeinput, true)
@@ -262,6 +268,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     // 交回队列等重试的令牌。放 ref 而不是 state：占位随每次文档变化映射位置，
     // 存进 state 会让正文每敲一个字都重渲染整个编辑器。
     const pendingSlots = useRef<SlotRegistry>(new WeakMap())
+    const pasteHistory = useRef(new WeakMap<readonly AttachmentQueueSlotInput[], ImagePaste>())
     // ⌘/Ctrl+⇧+V 按下后置位，交给紧随其后的 paste 事件消费；keyup 时仍未消费则主动读剪贴板。
     const plainPastePendingRef = useRef(false)
     const [theme, setTheme] = useState<"dark" | "light">(() => document.documentElement.classList.contains("dark") ? "dark" : "light")
@@ -301,6 +308,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       let frame = 0
       const follow = () => {
         frame = 0
+        const focused = document.activeElement
+        if (focused instanceof HTMLElement && host?.contains(focused) && focused.closest(".cm-md-image-tools")) {
+          scrollElementIntoVisibleBand(focused)
+          return
+        }
         const control = controlRef.current
         if (control?.hasFocus()) scrollCursorIntoView(control.getView())
       }
@@ -343,21 +355,30 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       EditorView.scrollHandler.of((view, range, options) => {
         const viewport = view.dom.closest<HTMLElement>('[data-slot="scroll-area-viewport"]')
         if (!viewport) return false
-        // 正文使用外层 ScrollArea，默认 CodeMirror 滚动无法定位屏外命中。
-        // 行块位置在虚拟行尚未挂载时也可用；这里仅滚动，不在测量阶段 dispatch。
-        const block = view.lineBlockAt(range.head)
-        const top = view.documentTop + block.top
-        const bottom = top + block.height
-        const visible = viewport.getBoundingClientRect()
-        // 手机上键盘之上有格式栏/选区条压底，固定边距会把文末行留在条子后面。
-        const bottomMargin = settings.platform === "mobile" ? 24 + bottomOverlayHeight(view.dom) : 24
-        let delta = 0
-        if (options.y === "start") delta = top - visible.top - options.yMargin
-        else if (options.y === "end") delta = bottom - visible.bottom + options.yMargin
-        else if (options.y === "center") delta = (top + bottom - visible.top - visible.bottom) / 2
-        else if (top < visible.top + 24) delta = top - visible.top - 24
-        else if (bottom > visible.bottom - bottomMargin) delta = bottom - visible.bottom + bottomMargin
-        if (delta) viewport.scrollTop += delta
+        // scrollHandler 发生在 CodeMirror 更新布局期间。等测量阶段再读取坐标，
+        // 写入阶段只滚动外层视口，同一轮只处理最后一个定位请求。
+        const doc = view.state.doc
+        view.requestMeasure({
+          key: viewport,
+          read() {
+            if (view.state.doc !== doc || !viewport.isConnected) return 0
+            // 正文使用外层 ScrollArea，默认 CodeMirror 滚动无法定位屏外命中。
+            const { top, bottom } = cursorRectAt(view, range)
+            const visible = viewport.getBoundingClientRect()
+            // 手机上键盘之上有格式栏/选区条压底，固定边距会把文末行留在条子后面。
+            const bottomMargin = settings.platform === "mobile" ? 24 + bottomOverlayHeight(view.dom) : 24
+            let delta = 0
+            if (options.y === "start") delta = top - visible.top - options.yMargin
+            else if (options.y === "end") delta = bottom - visible.bottom + options.yMargin
+            else if (options.y === "center") delta = (top + bottom - visible.top - visible.bottom) / 2
+            else if (top < visible.top + 24) delta = top - visible.top - 24
+            else if (bottom > visible.bottom - bottomMargin) delta = bottom - visible.bottom + bottomMargin
+            return delta
+          },
+          write(delta) {
+            if (delta) viewport.scrollTop += delta
+          },
+        })
         return true
       }),
     ], [])
@@ -370,7 +391,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
     // （两者都来自 languageExtensions 与 behaviorExtensions，不在这些 Compartment 里）
     // 原样保留。因此切换只是一次 reconfigure，不重建 EditorView、不动文档、不清撤销栈。
     const buildLivePreviewExtensions = useCallback(({ settings }: EditorExtensionContext): Extension => settings.livePreview
-      ? markdownLivePreviewBase(livePreviewOptionsFor(settings, handlers, settings.platform))
+      ? [markdownLivePreviewBase(livePreviewOptionsFor(settings, handlers, settings.platform)), keymap.of([{ key: "End", run: movePastHiddenLineEnd }])]
       : [lineNumbers(), foldGutter()], [])
 
     const buildTableEditingExtensions = useCallback(({ settings }: EditorExtensionContext): Extension => settings.tableEditing
@@ -387,15 +408,49 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       slashCompletion,
       // 列表 / 引用回车续写、结构行 Tab 缩进、选中文字敲 * ` ~ 即包裹。
       markdownInputEnhancements(),
+      // 撤销、重做都带回同一批次标识。两次粘贴即使文字完全相同，也不能相互认领图片。
+      invertedEffects.of(tr => tr.effects.filter(effect => effect.is(imagePasteToken))),
       wikiLinkCompletion(() => handlers.current.getWikiLinkSuggestions?.() ?? []),
       EditorView.updateListener.of((update) => {
-        if (update.docChanged) for (const mark of insertionMarks.current) {
-          mark.from = update.changes.mapPos(mark.from, 1)
-          mark.to = Math.max(mark.from, update.changes.mapPos(mark.to, -1))
-          // 「选区是否保持不动」的对照点随同一事务映射，用户在书签前输入不会误判成动过选区。
-          if (mark.anchor !== undefined) mark.anchor = update.changes.mapPos(mark.anchor, 1)
-          if (mark.head !== undefined) mark.head = update.changes.mapPos(mark.head, -1)
+        // 替换占位时为重建历史暂时退回粘贴前。其他排队中的附件只映射净变化，避免书签折叠。
+        const replacement = update.transactions[1]?.annotation(imageSlotReplacement)
+        const transactions = replacement
+          ? [update.startState.update({ changes: replacement, userEvent: "input.attachment", filter: false })]
+          : update.transactions
+        let replay: PasteToken["replay"]
+        if (update.docChanged) for (const tr of transactions) {
+          for (const effect of tr.effects) {
+            if (!effect.is(imagePasteToken)) continue
+            const token = effect.value
+            token.undone = tr.isUserEvent("undo")
+            if (tr.isUserEvent("redo") && token.replay) {
+              replay = token.replay
+              token.replay = undefined
+            }
+          }
+          if (!tr.docChanged) continue
+          for (const mark of insertionMarks.current) {
+            // 同一个视图会复用给其他笔记。旧笔记的偏移不能套用到新笔记的事务上，
+            // 否则越界会中断下面的 notifyViewUpdate，连新笔记刚打的字也无法保存。
+            if (!mark.ownsDocument()) continue
+            if (!mark.doc?.eq(tr.startState.doc)) {
+              mark.doc = null
+              insertionMarks.current.delete(mark)
+              continue
+            }
+            mark.doc = tr.newDoc
+            // 同一光标处，排队在前的附件先落笔，后来键入的文字留在图片后面。
+            // 空选区的两端必须同向映射，否则第二张图完成时会把光标留在两图之间。
+            const caret = mark.anchor !== undefined && mark.anchor === mark.head
+            const side = caret && tr.isUserEvent("input") && !tr.isUserEvent("input.attachment") ? -1 : 1
+            mark.from = tr.changes.mapPos(mark.from, side)
+            mark.to = Math.max(mark.from, tr.changes.mapPos(mark.to, -1))
+            if (mark.anchor !== undefined) mark.anchor = tr.changes.mapPos(mark.anchor, side)
+            if (mark.head !== undefined) mark.head = tr.changes.mapPos(mark.head, caret ? side : -1)
+          }
         }
+        // 重做已经结束写入的粘贴时，只把最终结果通知宿主。
+        if (replay?.(update.view)) return
         // 会话快照（撤销历史、选区、滚动）统一由 control 负责，事件外发也在其中判定文档身份。
         control.notifyViewUpdate(update)
         if (update.docChanged) handlers.current.onHistoryChange?.(undoDepth(update.state) > 0, redoDepth(update.state) > 0)
@@ -403,11 +458,12 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         const position = update.state.selection.main.head
         const line = update.state.doc.lineAt(position)
         handlers.current.onCursorChange?.(line.number, position - line.from + 1)
-        handlers.current.onSelectionChange?.(!update.state.selection.main.empty)
         // 工具栏高亮跟随光标与选区；表格单元格编辑时由单元格自己的汇报接管。
         if (!activeTableEdit(update.view)) handlers.current.onFormatStateChange?.(detectFormatState(update.state))
         // 打字打到可视区边缘、或光标跳到远处时同样要跟过去，否则又落到键盘后面。
-        if (control.getSettings().platform === "mobile" && update.view.hasFocus) scrollCursorIntoView(update.view)
+        if (control.getSettings().platform === "mobile" && update.view.hasFocus && !update.transactions.some((tr) => tr.scrollIntoView)) {
+          scrollCursorIntoView(update.view)
+        }
       }),
       // 行右侧空白落到本行行尾（详见 blankLineEndAt）。用 mouseSelectionStyle 而不是
       // mousedown 处理器：它只替换落点计算，Shift 扩选与多选仍由 CodeMirror 原生驱动。
@@ -525,36 +581,55 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
               handlers.current.onPasteError?.("剪贴板里没有纯文本内容")
               return true
             }
-            const range = view.state.selection.main
-            view.dispatch({
-              changes: { from: range.from, to: range.to, insert: text },
-              selection: { anchor: range.from + text.length },
-              scrollIntoView: true,
-              userEvent: "input.paste",
-            })
+            insertClipboardText(view, text)
             return true
           }
-          // 代码范围中的粘贴必须保持字面内容：URL 不能包成链接，HTML 也不能转换成强调/列表。
-          // 返回 false 交给 CodeMirror 原生粘贴，可保留一次撤销且不改动选区之外的文本。
-          if (!control.getSettings().readOnly && shouldPasteAsPlainText(view.state)) return false
+          const onInsertFiles = handlers.current.onInsertFiles
+          const files = clipboard.files
+          // macOS WebView 的 paste 事件可能完全不暴露图片；仅在事件确实为空时才显式读原生剪贴板，
+          // 普通文字粘贴不会触发权限调用。异步结果会在落笔前核验原文、选区和编辑器实例。
+          if (!control.getSettings().readOnly && !text && !clipboard.html && !files.length && onInsertFiles) {
+            event.preventDefault()
+            const pasteSessionKey = sessionKeyRef.current
+            const pasteState = view.state
+            const owner = historyOwnerRef.current
+            void pasteClipboardAtSnapshot(
+              view,
+              onInsertFiles,
+              handlers.current.onPasteError,
+              () => controlRef.current === control
+                && sessionKeyRef.current === pasteSessionKey
+                && owner === historyOwnerRef.current
+                && !control.isComposing()
+                && !activeTableEdit(view)
+                && handlers.current.onInsertFiles === onInsertFiles
+                && view.dom.isConnected
+                && !view.state.readOnly
+                && view.state.doc === pasteState.doc
+                && view.state.selection.eq(pasteState.selection),
+            )
+            return true
+          }
+          // 代码粘贴保持字面意思；只有图片时拦住默认粘贴，避免空内容替换选中的代码。
+          if (!control.getSettings().readOnly && shouldPasteAsPlainText(view.state)) {
+            if (files.length && files.every((file) => file.type.startsWith("image/"))
+                && (!text || isImageClipboardWithIncidentalName(files, text, clipboard.html))) {
+              event.preventDefault()
+              handlers.current.onPasteError?.(CODE_IMAGE_HINT)
+              return true
+            }
+            return false
+          }
           // 选中文字时粘一个链接，直接包成 [选中文字](URL)。
           if (text && !control.getSettings().readOnly && wrapSelectionAsLink(view, text)) {
             event.preventDefault()
             return true
           }
           // 截图与图片文件的剪贴板不带纯文本；Excel 等来源同时带文本时仍按普通粘贴处理。
-          const onInsertFiles = handlers.current.onInsertFiles
-          const files = clipboard.files
           if (files.length > 0 && ((!text && !clipboard.html) || isImageClipboardWithIncidentalName(files, text, clipboard.html))) {
-            if (!onInsertFiles || control.getSettings().readOnly) return false
-            try { validateClipboardFiles(files) }
-            catch (error) {
-              event.preventDefault()
-              handlers.current.onPasteError?.(error instanceof Error ? error.message : "剪贴板文件无法插入")
-              return true
-            }
+            if (control.getSettings().readOnly) return false
             event.preventDefault()
-            onInsertFiles(files)
+            pasteFiles(files, onInsertFiles, handlers.current.onPasteError)
             return true
           }
           // 网页/Office 的混合剪贴板继续进入 HTML 转 Markdown；其中附带的资源文件不是用户要插入的附件。
@@ -574,7 +649,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
             const placeholders: HtmlImagePlaceholder[] = []
             const markdown = html
               ? htmlToMarkdown(html, {
-                imageCoveredByFile: createClipboardImageCoverage(html, files),
+                imageCoveredByFile: onInsertFiles ? createClipboardImageCoverage(html, files) : undefined,
                 onImagePlaceholder: (placeholder) => placeholders.push(placeholder),
               })
               : null
@@ -584,10 +659,12 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
               event.preventDefault()
               if (!markdown) {
                 // 转换没有产出文字，只剩要交给附件队列的图片文件。
-                if (handlers.current.onInsertFiles) handlers.current.onInsertFiles(imageFiles)
+                pasteFiles(imageFiles, onInsertFiles, handlers.current.onPasteError)
                 return true
               }
               const range = view.state.selection.main
+              const token: PasteToken = { undone: false }
+              const beforePaste = view.state.doc
               const insertFrom = range.from
               let insert = ""
               // 行内片段（单个加粗词、链接等）原位插入，不拆当前段落。
@@ -607,6 +684,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
               }
               view.dispatch({
                 changes: { from: range.from, to: range.to, insert },
+                effects: placeholders.length ? imagePasteToken.of(token) : undefined,
                 // 光标落在插入内容之后（含补的空行），后续输入不会粘进表格/标题行。
                 selection: { anchor: range.from + insert.length },
                 scrollIntoView: true,
@@ -622,34 +700,15 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
                   const slot = { from: base + placeholder.offset, text: placeholder.text }
                   if (!placeholdersConflict(slots, placeholder.fileIndex, slot)) slots[placeholder.fileIndex] = slot
                 }
+                const paste = { before: beforePaste, after: view.state.doc, token }
+                pasteHistory.current.set(slots, paste)
                 const accepted = handlers.current.onInsertFiles(imageFiles, undefined, { slots })
                 // 宿主不受理（只读、库不支持写附件）：立刻把占位还原成「无法导入」说明，
                 // 否则正文里会留下一句没有后续的「图片写入中…」。
-                if (accepted === false) restoreImagePlaceholders(view, slots)
+                if (accepted === false) restoreImagePlaceholders(view, slots, paste)
               }
               return true
             }
-          }
-          // macOS WebView 的 paste 事件可能完全不暴露图片；仅在事件确实为空时才显式读原生剪贴板，
-          // 普通文字粘贴不会触发权限调用。异步结果会在落笔前核验原文、选区和编辑器实例。
-          if (!control.getSettings().readOnly && !text && !clipboard.html && handlers.current.onInsertFiles) {
-            event.preventDefault()
-            const onInsertFiles = handlers.current.onInsertFiles
-            const pasteSessionKey = sessionKeyRef.current
-            const pasteState = view.state
-            void pasteClipboardAtSnapshot(
-              view,
-              onInsertFiles,
-              handlers.current.onPasteError,
-              () => controlRef.current === control
-                && sessionKeyRef.current === pasteSessionKey
-                && handlers.current.onInsertFiles === onInsertFiles
-                && view.dom.isConnected
-                && !view.state.readOnly
-                && view.state.doc === pasteState.doc
-                && view.state.selection.eq(pasteState.selection),
-            )
-            return true
           }
           return false
         },
@@ -669,7 +728,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           // 标记只服务于紧随 ⌘⇧V 的那一次粘贴，任何新按键都说明那一趟已经结束。
           // 必须放在最前面（含无修饰键的按键）：否则标记会一直挂着，被后来的普通粘贴误消费。
           plainPastePendingRef.current = false
-          if (event.isComposing || !(event.metaKey || event.ctrlKey)) return false
+          if (control.isComposing() || event.isComposing || event.keyCode === 229 || !(event.metaKey || event.ctrlKey)) return false
           const key = event.key.toLocaleLowerCase()
           // ⌘/Ctrl+⇧+V：粘贴为纯文本。网页/Office 的富文本剪贴板默认会被转成 Markdown，
           // 想原样保留一段带 * 或列表符号的文字时没有别的入口。macOS 的「粘贴并匹配样式」
@@ -888,19 +947,27 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       // 返回 null 让队列走显式降级（追加到原笔记末尾），而不是把引用写进当前笔记。
       if (ownerSessionKey !== undefined && ownerSessionKey !== sessionKeyRef.current) return null
       const view = controlRef.current?.getView()
-      const target = view ? activeTableEdit(view) : undefined
+      if (!view) return null
+      const target = activeTableEdit(view)
       const tableEnd = target?.input.closest<HTMLElement>(".cm-md-table-wrap")?.dataset.tableTo
-      const oldLength = view?.state.doc.length ?? 0
+      const oldLength = view.state.doc.length
       target?.commit()
-      const range = view?.state.selection.main
-      const end = tableEnd ? Number(tableEnd) + (view?.state.doc.length ?? 0) - oldLength : undefined
+      const range = view.state.selection.main
+      const end = tableEnd ? Number(tableEnd) + view.state.doc.length - oldLength : undefined
       // 书签永远是零宽插入点：有选区时取选区起点，选中文字原样保留；
       // position 是文件拖入的落点坐标换算结果，与当前光标无关。
-      const at = end ?? input.position ?? range?.from ?? 0
+      const at = end ?? input.position ?? range.from
+      const markSessionKey = sessionKeyRef.current
+      const ownerNoteId = storageKeyRef.current
+      const ownerRevision = revisionRef.current
+      const ownsDocument = () => markSessionKey === sessionKeyRef.current && ownerNoteId === storageKeyRef.current
+        && (ownerRevision === undefined || revisionRef.current === ownerRevision)
+      const origin = { doc: view.state.doc, ownsDocument }
       const mark: InsertionMark = {
-        anchor: end === undefined && input.position === undefined ? range?.anchor : undefined,
+        ...origin,
+        anchor: end === undefined && input.position === undefined ? range.anchor : undefined,
         from: at,
-        head: end === undefined && input.position === undefined ? range?.head : undefined,
+        head: end === undefined && input.position === undefined ? range.head : undefined,
         to: at,
       }
       // 重试走令牌、新粘贴走偏移，两条路都在这里换成同一份占位标记。
@@ -908,10 +975,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       // 重试**必须**用令牌里那份标记，不能照旧偏移重建：偏移描述的是当初那一刻的正文，
       // 用户在上传期间敲的字、以及上一轮就地写下的失败说明，都已经让它对不上了。
       // 令牌里的标记从第一次落笔起就留在 insertionMarks 里跟着每次变更映射位置。
+      const paste = input.placeholders ? pasteHistory.current.get(input.placeholders) : undefined
       const slotMarks: (SlotMark | null)[] = input.retrySlots
         ? input.retrySlots.map((slot) => (slot ? pendingSlots.current.get(slot) ?? null : null))
         : input.placeholders?.map((placeholder) =>
-          placeholder ? { from: placeholder.from, text: placeholder.text, to: placeholder.from + placeholder.text.length } : null) ?? []
+          placeholder ? { ...origin, from: placeholder.from, text: placeholder.text, to: placeholder.from + placeholder.text.length } : null) ?? []
       for (const slotMark of slotMarks) if (slotMark) insertionMarks.current.add(slotMark)
       // 重试时一个令牌都换不出标记（记录已被移除、或本实例根本不是创建它的那个）：
       // 按「没有占位」处理，交给队列降级追加，而不是照着一个不属于自己的位置落笔。
@@ -919,13 +987,6 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       // 零宽书签只在没有占位时才用：拖入与粘贴之外的路径都走它。
       const usesBookmark = slotMarks.length === 0
       if (usesBookmark) insertionMarks.current.add(mark)
-      // 书签同时记住发起时的笔记身份与编辑器实例：异步附件完成时据此判断
-      // 「这篇笔记是否还是当前笔记」「视图是否还是同一个」。
-      const markSessionKey = sessionKeyRef.current
-      const ownerNoteId = storageKeyRef.current
-      // 发起时的远端修订号。上传期间若被同步合并过，文档偏移与书签的映射关系
-      // 已经不可信，落笔会插到语义错误的位置。
-      const ownerRevision = revisionRef.current
 
       /**
        * 从映射表里摘掉这些占位标记：书签本身，外加所有没被点名放过的占位。
@@ -952,20 +1013,19 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         if (!currentView?.dom.isConnected || currentView.state.readOnly) return { reason: "unavailable" }
         // 已经切到别的笔记：书签里的文档偏移属于上一篇，写进去会插到错误位置。
         // 让调用方走「追加到原笔记末尾」的安全降级，而不是污染当前笔记。
-        if (markSessionKey !== sessionKeyRef.current || ownerNoteId !== storageKeyRef.current) return { reason: "unplaced" }
-        // 上传期间这篇笔记被同步合并过（revision 变了）：偏移映射已不可信，
-        // 同样走安全降级，绝不按旧偏移落笔。
-        if (ownerRevision !== undefined && revisionRef.current !== ownerRevision) return { reason: "unplaced" }
+        if (!ownsDocument()) return { reason: "unplaced" }
+        // 切回时会重建 EditorState。正文相同才可续用旧光标，切走期间的外部改写没有可映射的事务。
+        if (usesBookmark && !mark.doc?.eq(currentView.state.doc)) return { reason: "unplaced" }
         return { view: currentView }
       }
 
-      // 登记一处占位、并返回代表它的令牌。令牌只带一个 dispose：它的内容（占位标记）
-      // 存在本实例的 pendingSlots 里，队列拿到的始终是个不透明值。
+      // 令牌仅对外暴露清理所需的原文，具体偏移和映射状态由编辑器持有。
       const newSlot = (slotMark: SlotMark): AttachmentQueueSlot => {
         const token: AttachmentQueueSlot = {
           // 令牌作废与占位标记的摘除必须是同一件事：只摘一处，另一处会留在映射表里
           // 随每次文档变化白算位置（队列移除记录时走的就是这个 dispose）。
           dispose: () => { insertionMarks.current.delete(slotMark); pendingSlots.current.delete(token) },
+          get placeholderText() { return slotMark.text },
         }
         pendingSlots.current.set(token, slotMark)
         return token
@@ -993,7 +1053,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         slots,
         unplaced: "",
       })
-      const result = outcome()
+      const result: ReturnType<typeof outcome> & Pick<AttachmentQueuePlacementOutcome, "onReplay"> = outcome()
       const unplacedSnippets: string[] = []
       // 交回队列继续等重试的令牌。它们对应的占位标记仍然生效（正文里那句失败说明），
       // dispose 必须放过它们，否则重试就再也找不到这处落点，引用只能追加到笔记末尾。
@@ -1026,11 +1086,15 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         // 路由栈会保活上一页编辑器；异步附件可以继续写回它绑定的文档，
         // 但隐藏页绝不能在完成时抢焦点或滚动，否则当前笔记会突然跳动。
         const editorIsActive = !view.dom.closest("[inert]")
-        if (selectionUntouched && editorIsActive) {
-          view.dispatch({ changes: { from, to, insert }, selection: { anchor: from + insert.length }, userEvent: "input.attachment", scrollIntoView: true })
-        } else {
-          view.dispatch({ changes: { from, to, insert }, userEvent: "input.attachment" })
-        }
+        const follow = selectionUntouched && editorIsActive
+        // 图片写入后马上输入说明，第一次撤销只应撤回文字。
+        view.dispatch({
+          changes: { from, to, insert },
+          selection: follow ? { anchor: from + insert.length } : undefined,
+          scrollIntoView: follow,
+          annotations: isolateHistory.of("full"),
+          userEvent: "input.attachment",
+        })
         return true
       }
 
@@ -1065,7 +1129,10 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
             result.unplaced = aggregateSnippets(unplacedSnippets)
             // 不能操作当前编辑器时，只把原文占位交给按库/笔记校验的降级清理。
             placements.forEach((placement, index) => {
-              if (slotMarks[index] && (placement?.markdown || placement?.cancelled)) result.leftover.push(slotMarks[index]!.text)
+              if (!placement || !slotMarks[index]) return
+              result.leftover.push(slotMarks[index].text)
+              forget(slotMarks[index], slots[index])
+              slots[index] = null
             })
             settled = true
             return result
@@ -1083,13 +1150,31 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
               if (!placement) return
               if (!slotMark) {
                 if (placement.markdown) unplacedSnippets.push(placement.markdown)
+                if (token?.placeholderText) result.leftover.push(token.placeholderText)
                 if (token) forget(null, token)
                 slots[index] = null
                 return
               }
+              if (paste?.token.undone) {
+                // 原粘贴已撤销，另一次粘贴留下的同文占位也不能清理。
+                if (placement.markdown) {
+                  result.dropped += 1
+                  result.results[index] = "dropped"
+                }
+                forget(slotMark, token)
+                slots[index] = null
+                return
+              }
+              // 上传期间曾撤销再重做时，原占位的映射已经折叠，全文相同才可复用初始坐标。
+              const original = input.placeholders?.[index]
+              if (original && paste?.after.eq(currentView.state.doc)) {
+                slotMark.from = original.from
+                slotMark.to = original.from + original.text.length
+              }
               const { from, to } = slotMark
-              if (to > currentView.state.doc.length) {
+              if (!slotMark.ownsDocument() || !slotMark.doc?.eq(currentView.state.doc) || to > currentView.state.doc.length) {
                 if (placement.markdown) unplacedSnippets.push(placement.markdown)
+                result.leftover.push(slotMark.text)
                 forget(slotMark, token)
                 slots[index] = null
                 return
@@ -1144,14 +1229,34 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
             if (changes.length > 0) {
               // 文件顺序可能与 HTML 顺序不同，CodeMirror 的变更区间必须按正文位置排序。
               changes.sort((left, right) => left.from - right.from)
-              const changeSet = currentView.state.changes(changes)
-              currentView.dispatch({ changes: changeSet, userEvent: "input.attachment" })
+              const changeSet = replaceImageSlots(currentView, changes, paste)
               // 自己替换了占位，旧 text/to 已失效；先映射前面其它图片造成的偏移，再登记新范围。
               for (const entry of retained) {
                 entry.mark.from = changeSet.mapPos(entry.mark.from, -1)
                 entry.mark.text = entry.text
                 entry.mark.to = entry.mark.from + entry.text.length
+                entry.mark.doc = currentView.state.doc
                 insertionMarks.current.add(entry.mark)
+              }
+            }
+            if (paste?.token.undone && input.placeholders) {
+              const replacements = input.placeholders.flatMap((slot, index) => {
+                const placement = placements[index]
+                if (!slot || !placement) return []
+                const insert = placement.markdown ?? (placement.cancelled
+                  ? slot.text.replace(PLACEHOLDER_NOTE, "（图片写入已取消）")
+                  : attachmentFailurePlaceholder(slot.text, placement.reason))
+                return [{ from: slot.from, to: slot.from + slot.text.length, insert }]
+              })
+              if (replacements.length) {
+                let onReplay: (() => void) | undefined
+                result.onReplay = (notify) => { onReplay = notify }
+                paste.token.replay = (view) => {
+                  if (!paste.after.eq(view.state.doc)) return false
+                  replaceImageSlots(view, replacements, paste)
+                  onReplay?.()
+                  return true
+                }
               }
             }
             settled = true
@@ -1186,6 +1291,11 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         return createInsertion({ placeholders, position, retrySlots }, ownerSessionKey)
       },
       collapseSelection() {
+        const input = activeTableEdit(controlRef.current?.getView())?.input
+        if (input) {
+          input.setSelectionRange(input.selectionEnd, input.selectionEnd)
+          return
+        }
         controlRef.current?.dispatchCommand({ type: "selection.collapse" })
       },
       async copySelection() {
@@ -1195,7 +1305,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           ? input.value.slice(input.selectionStart, input.selectionEnd)
           : selectedMarkdownRanges(view).map((range) => range.text).join("\n")
         if (!selected) return false
-        return writeClipboardText(selected, "text")
+        return writeClipboardText(selected, input ? "selection" : "text")
       },
       async cutSelection() {
         const control = controlRef.current
@@ -1205,25 +1315,28 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         const selected = target
           ? target.input.value.slice(target.input.selectionStart, target.input.selectionEnd)
           : ranges.map((range) => range.text).join("\n")
-        if (!view || control!.getSettings().readOnly || !selected) return false
+        if (!control || !view || control.isComposing() || control.getSettings().readOnly || !selected) return false
+        const owner = historyOwnerRef.current
         const state = view.state
         const inputValue = target?.input.value
         const inputFrom = target?.input.selectionStart
         const inputTo = target?.input.selectionEnd
-        if (!await writeClipboardText(selected, "text")) return false
-        // 剪贴板授权可能异步返回；期间正文/选区变了就只复制，不删除任何新选区。
+        // 单元格原生选区就是要复制的文字，回退到系统复制时无需创建临时输入框打断编辑。
+        if (!await writeClipboardText(selected, target ? "selection" : "text")) return false
+        // 剪贴板授权可能异步返回；期间换笔记、开始组词或移动选区时，只复制，不删除。
+        if (controlRef.current !== control || owner !== historyOwnerRef.current || control.isComposing() || activeTableEdit(view) !== target) return false
+        if (view.state.doc !== state.doc || !view.state.selection.eq(state.selection) || view.state.readOnly || !view.dom.isConnected) return false
         if (target) {
-          if (activeTableEdit(view) !== target || target.input.value !== inputValue || target.input.selectionStart !== inputFrom || target.input.selectionEnd !== inputTo) return false
-          target.input.setRangeText("", inputFrom, inputTo, "end")
-          target.commit()
-        } else {
-          if (view.state.doc !== state.doc || !view.state.selection.eq(state.selection) || view.state.readOnly || !view.dom.isConnected) return false
-          view.dispatch({
-            changes: ranges.map((range) => ({ from: range.from, to: range.to })),
-            selection: { anchor: ranges[0].from },
-            userEvent: "delete.cut",
-          })
+          const { input } = target
+          if (input.value !== inputValue || input.selectionStart !== inputFrom || input.selectionEnd !== inputTo) return false
+          target.replace(input.selectionStart, input.selectionEnd, "")
+          return true
         }
+        view.dispatch({
+          changes: ranges.map((range) => ({ from: range.from, to: range.to })),
+          selection: { anchor: ranges[0].from },
+          userEvent: "delete.cut",
+        })
         view.focus()
         return true
       },
@@ -1368,7 +1481,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
       async pasteAtSelection() {
         const control = controlRef.current
         const view = control?.getView()
-        if (!view || control!.getSettings().readOnly) return false
+        if (!control || !view || control.isComposing() || control.getSettings().readOnly) return false
+        const owner = historyOwnerRef.current
         const target = activeTableEdit(view)
         const state = view.state
         const onInsertFiles = handlers.current.onInsertFiles
@@ -1376,13 +1490,15 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
         const inputSnapshot = target ? { value: target.input.value, from: target.input.selectionStart, to: target.input.selectionEnd } : undefined
         const isCurrentPaste = () => controlRef.current === control
           && sessionKeyRef.current === pasteSessionKey
+          && owner === historyOwnerRef.current
+          && !control.isComposing()
+          && activeTableEdit(view) === target
           && handlers.current.onInsertFiles === onInsertFiles
           && view.dom.isConnected
           && !view.state.readOnly
           && view.state.doc === state.doc
           && view.state.selection.eq(state.selection)
-          && (!target || (activeTableEdit(view) === target
-            && target.input.value === inputSnapshot?.value
+          && (!target || (target.input.value === inputSnapshot?.value
             && target.input.selectionStart === inputSnapshot.from
             && target.input.selectionEnd === inputSnapshot.to))
         let content
@@ -1398,17 +1514,15 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           return false
         }
         if (!text && content.files.length > 0) {
-          if (!onInsertFiles) return false
           if (shouldPasteAsPlainText(state)) {
-            handlers.current.onPasteError?.("代码范围内不能插入图片")
+            handlers.current.onPasteError?.(CODE_IMAGE_HINT)
             return false
           }
           // 回调也绑定在用户点击粘贴的那一刻；父级即使复用了编辑器实例并换了笔记，
           // 迟到结果也不会借用新笔记的附件写入函数。
           // 已确认选区未变化，交给 captureInsertion 记录 anchor/head；附件完成后光标才能跟到图片后，
           // live preview 随即把引用渲染成图片。显式 position 只留给真正的鼠标拖放落点。
-          onInsertFiles(content.files)
-          return true
+          return pasteFiles(content.files, onInsertFiles, handlers.current.onPasteError)
         }
         if (!text) return false
         if (target) {
@@ -1417,12 +1531,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorHandle, MarkdownEditorPro
           return true
         }
         // 菜单关闭 / 焦点恢复也会产生事务；只核验正文与选区，避免把无关状态更新误判为用户改写。
-        const selection = view.state.selection.main
-        view.dispatch({
-          changes: { from: selection.from, to: selection.to, insert: text },
-          selection: { anchor: selection.from + text.length },
-          scrollIntoView: true,
-        })
+        insertClipboardText(view, text)
         view.focus()
         return true
       },
@@ -1582,11 +1691,12 @@ function commitLocalDrafts(view: EditorView | undefined) {
 // 不会因为父组件的每次渲染换引用而触发装饰整体重建。
 function livePreviewOptionsFor(
   settings: EditorSettings,
-  handlers: { current: { onLinkMenu?: (tap: EditorLinkTap) => void; onLoadWikiNote?: (target: string) => void; onOpenWikiLink?: (target: string) => void; onResolveAsset?: (source: string) => Promise<VaultAsset | null>; onResolveWikiNote?: (target: string) => EmbeddedWikiNoteResult; onFormatStateChange?: (state: EditorFormatState | null) => void } },
+  handlers: { current: { onLinkMenu?: (tap: EditorLinkTap) => void; onLoadWikiNote?: (target: string) => void; onOpenWikiLink?: (target: string) => void; onResolveAsset?: (source: string) => Promise<VaultAsset | null>; onResolveWikiNote?: (target: string) => EmbeddedWikiNoteResult; onFormatStateChange?: (state: EditorFormatState | null) => void; onSelectionChange?: (hasSelection: boolean) => void } },
   platform: "desktop" | "mobile",
 ): LivePreviewOptions {
   return {
     assetScope: settings.assetScope,
+    compact: platform === "mobile",
     onLoadWikiNote: (target) => handlers.current.onLoadWikiNote?.(target),
     onOpenWikiLink: (target) => handlers.current.onOpenWikiLink?.(target),
     // 移动端点按链接交给宿主菜单（打开/编辑/移除），桌面端与只读笔记维持单击直接打开。
@@ -1598,7 +1708,10 @@ function livePreviewOptionsFor(
     } : undefined,
     onResolveAsset: (source) => handlers.current.onResolveAsset?.(source) ?? Promise.resolve(null),
     onResolveWikiNote: (target) => handlers.current.onResolveWikiNote?.(target) ?? { status: "missing" },
-    onTableFormatState: (state) => handlers.current.onFormatStateChange?.(state ? { ...state, heading: 0 } : null),
+    onTableFormatState: (state, hasSelection) => {
+      handlers.current.onFormatStateChange?.(state ? { ...state, heading: 0 } : null)
+      if (platform === "mobile") handlers.current.onSelectionChange?.(Boolean(hasSelection))
+    },
     tableStorageKey: settings.assetScope,
   }
 }
@@ -1610,19 +1723,46 @@ function isImageClipboardWithIncidentalName(files: File[], text: string | null, 
   return files.some((file) => normalized === file.name.toLocaleLowerCase())
 }
 
-async function pasteClipboardAtSnapshot(view: EditorView, onInsertFiles: (files: File[], position?: number) => void, onError?: (message: string) => void, isCurrent: () => boolean = () => true) {
+const CODE_IMAGE_HINT = "代码范围内不能插入图片，请移到正文后再粘贴"
+
+function pasteFiles(files: File[], onInsertFiles?: (files: File[]) => boolean | void, onError?: (message: string) => void) {
+  try { validateClipboardFiles(files) }
+  catch (error) {
+    onError?.(error instanceof Error ? error.message : "剪贴板文件无法插入")
+    return false
+  }
+  if (onInsertFiles && onInsertFiles(files) !== false) return true
+  onError?.("当前笔记无法插入附件")
+  return false
+}
+
+function insertClipboardText(view: EditorView, text: string) {
+  const { from, to } = view.state.selection.main
+  // CodeMirror 把 CRLF 当作一个换行，光标必须按转换后的文档长度定位。
+  const insert = view.state.toText(text)
+  view.dispatch({
+    changes: { from, to, insert },
+    selection: { anchor: from + insert.length },
+    scrollIntoView: true,
+    userEvent: "input.paste",
+  })
+}
+
+async function pasteClipboardAtSnapshot(view: EditorView, onInsertFiles: (files: File[]) => boolean | void, onError?: (message: string) => void, isCurrent: () => boolean = () => true) {
   const state = view.state
   try {
     const content = await readClipboardContent()
     if (!isCurrent() || !view.dom.isConnected || view.state.doc !== state.doc || !view.state.selection.eq(state.selection) || view.state.readOnly) return false
     if (content.text) {
-      const range = state.selection.main
-      view.dispatch({ changes: { from: range.from, to: range.to, insert: content.text }, selection: { anchor: range.from + content.text.length }, scrollIntoView: true, userEvent: "input.paste" })
+      insertClipboardText(view, content.text)
       return true
     }
     if (content.files.length > 0) {
-      onInsertFiles(content.files)
-      return true
+      if (shouldPasteAsPlainText(state)) {
+        onError?.(CODE_IMAGE_HINT)
+        return false
+      }
+      return pasteFiles(content.files, onInsertFiles, onError)
     }
     if (isCurrent()) onError?.("剪贴板中没有可粘贴的内容")
   } catch (error) {
@@ -1648,13 +1788,7 @@ async function pastePlainTextAtSnapshot(
       onError?.("剪贴板里没有纯文本内容")
       return false
     }
-    const range = state.selection.main
-    view.dispatch({
-      changes: { from: range.from, to: range.to, insert: content.text },
-      selection: { anchor: range.from + content.text.length },
-      scrollIntoView: true,
-      userEvent: "input.paste",
-    })
+    insertClipboardText(view, content.text)
     return true
   } catch (error) {
     if (isCurrent()) onError?.(error instanceof Error ? error.message : "读取剪贴板失败")
@@ -1748,6 +1882,20 @@ function structuralHiddenLineContentStart(text: string) {
     structural = true
   }
   return structural && offset > 0 && offset <= text.length ? offset : null
+}
+
+// 即时预览下 End 可能停在隐藏的闭合标记之前，紧接着回车会把 *** 等拆到下一行。
+// 只跨过实际隐藏的行尾源码，软折行处仍由 CodeMirror 按视觉行移动。
+function movePastHiddenLineEnd(view: EditorView) {
+  const { doc, selection } = view.state
+  if (selection.ranges.length !== 1 || view.state.readOnly) return false
+  const line = doc.lineAt(selection.main.head)
+  const decorations = view.plugin(markdownLivePreviewPlugin)?.decorations
+  if (!decorations || !line.length || !rangeFullyHiddenSourceMarks(decorations, line.to - 1, line.to)) return false
+  const end = view.moveToLineBoundary(selection.main, true).head
+  if (end <= line.from || end >= line.to || !rangeFullyHiddenSourceMarks(decorations, end, line.to)) return false
+  view.dispatch({ selection: EditorSelection.cursor(line.to, -1), scrollIntoView: true, userEvent: "select" })
+  return true
 }
 
 function selectionCoversVisibleLineEnd(decorations: DecorationSet, to: number, lineTo: number) {
@@ -1877,6 +2025,8 @@ export function shouldPasteAsPlainText(state: EditorState) {
  * 这样用户改过这段文字时能查出来，绝不会覆盖他自己写的内容。
  */
 type InsertionMark = {
+  doc: EditorState["doc"] | null
+  ownsDocument: () => boolean
   anchor?: number
   from: number
   head?: number
@@ -1955,13 +2105,84 @@ function placeholdersConflict(
   return slots.some((other) => other !== null && slot.from < other.from + other.text.length && other.from < end)
 }
 
+type PasteToken = { undone: boolean; replay?: (view: EditorView) => boolean }
+const imagePasteToken = StateEffect.define<PasteToken>()
+const imageSlotReplacement = Annotation.define<ChangeSet>()
+type ImagePaste = { before: EditorState["doc"]; after: EditorState["doc"]; token: PasteToken }
+type ImageReplacement = { from: number; to: number; insert: string }
+
+function replaceImageSlots(view: EditorView, changes: ImageReplacement[], paste?: ImagePaste) {
+  const { state } = view
+  const replacement = state.changes(changes)
+  if (!paste) {
+    // 重试替换的是已落地的失败说明，沿用普通的附件撤销行为。
+    view.dispatch({ changes: replacement, annotations: isolateHistory.of("full"), userEvent: "input.attachment" })
+    return replacement
+  }
+  const selection = state.selection.map(replacement)
+  // 只在最近一次撤销精确对应这批粘贴时合并。两个事务一次提交，外部只收到最终正文。
+  let merged = false
+  if (paste.after.eq(state.doc)) {
+    undo({ state, dispatch: (back) => {
+      if (!back.newDoc.eq(paste.before) || !back.effects.some(effect => effect.is(imagePasteToken) && effect.value === paste.token)) return
+      const complete = back.state.update({
+        changes: back.changes.invert(state.doc).compose(replacement),
+        annotations: imageSlotReplacement.of(replacement),
+        selection,
+        userEvent: "input.paste",
+      })
+      view.dispatch([back, complete, ...preserveFollowingEdits(state, complete.state, replacement)])
+      merged = true
+    } })
+  }
+  if (!merged) {
+    // 中间有其他编辑时保留其历史。只把临时文字从历史映射中移除，再独立记录真实图片。
+    const clean = state.update({
+      changes: changes.map(({ from, to }) => ({ from, to })),
+      annotations: Transaction.addToHistory.of(false),
+    })
+    const complete = clean.state.update({
+      changes: changes.map(({ from, insert }) => ({ from: clean.changes.mapPos(from, -1), insert })),
+      selection,
+      annotations: isolateHistory.of("full"),
+      userEvent: "input.attachment",
+    })
+    view.dispatch([clean, complete])
+  }
+  return replacement
+}
+
+// 写入期间如果连同后续输入一起撤销，新粘贴事务会清空重做分支。
+// 将后续编辑映射到图片替换后的坐标，再逐笔退回，保持原有重做顺序和当前正文。
+function preserveFollowingEdits(original: EditorState, updated: EditorState, mapping: ChangeSet) {
+  const transactions: Transaction[] = []
+  while (redo({ state: original, dispatch: (next) => {
+    const changes = next.changes.map(mapping)
+    mapping = mapping.map(next.changes, true)
+    original = next.state
+    if (changes.empty && !next.effects.length) return
+    const edit = updated.update({
+      changes, selection: next.newSelection.map(mapping),
+      effects: StateEffect.mapEffects(next.effects, mapping),
+      annotations: isolateHistory.of("full"), filter: false,
+    })
+    transactions.push(edit)
+    updated = edit.state
+  } })) { /* 逐笔读取原来的重做分支 */ }
+  for (let i = transactions.length; i > 0; i--) {
+    undo({ state: updated, dispatch: back => {
+      transactions.push(back)
+      updated = back.state
+    } })
+  }
+  return transactions
+}
+
 /**
  * 宿主不受理这批文件（只读、库不支持写附件）时，把已经写进正文的「写入中…」还原成
  * 「无法导入」说明。留着「写入中」是一句不会兑现的承诺，用户会以为再等等就有图。
- *
- * 从后往前改：每处替换都会改变其后所有偏移，倒序处理才不会让还没执行的落点错位。
  */
-function restoreImagePlaceholders(view: EditorView, slots: readonly AttachmentQueueSlotInput[]) {
+function restoreImagePlaceholders(view: EditorView, slots: readonly AttachmentQueueSlotInput[], paste: ImagePaste) {
   const { doc } = view.state
   const changes: Array<{ from: number; insert: string; to: number }> = []
   for (const slot of slots) {
@@ -1972,10 +2193,7 @@ function restoreImagePlaceholders(view: EditorView, slots: readonly AttachmentQu
     changes.push({ from: slot.from, insert: "（图片无法导入：未能写入附件）", to })
   }
   if (changes.length === 0) return
-  view.dispatch({
-    changes: changes.sort((a, b) => b.from - a.from),
-    userEvent: "input.paste",
-  })
+  replaceImageSlots(view, changes, paste)
 }
 
 // 在表格末行、或紧邻其后的空行插入块时都需要边界，不能只处理文档末尾。

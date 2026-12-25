@@ -1,10 +1,12 @@
+import type { Note } from "@/types/note"
+import { resolveVaultAssetPath } from "@/services/vault/vault-path"
 import type { VaultAdapter, VaultFileEntry } from "@/services/vault/vault-adapter"
 import { parseMarkdownNoteHref } from "@/services/markdown/markdown-preview-utils"
 
 export type IndexedVaultFile = {
   content: string
   frontmatter: Record<string, string | string[]>
-  outgoingLinks: string[]
+  outgoingLinks: NonNullable<Note["outgoingLinks"]>
   path: string
   revision: string | undefined
   searchText: string
@@ -31,12 +33,26 @@ export function extractWikiLinks(content: string) {
     const target = normalizeNoteTarget(match[1])
     if (target) links.add(target)
   }
+  const paths = new Set<string>()
   for (const match of content.matchAll(markdownLinkPattern)) {
-    const href = parseMarkdownNoteHref(match[1])
-    const target = href ? normalizeNoteTarget(href) : ""
-    if (target) links.add(target)
+    // 仅用解析器校验链接。保留编码，避免路径解析时重复解码 %25、%23 等文件名。
+    if (!parseMarkdownNoteHref(match[1])) continue
+    paths.add(match[1].replace(/^<|>$/g, "").split(/[?#]/, 1)[0])
   }
-  return [...links]
+  return [...links, ...Array.from(paths, (href) => ({ href }))]
+}
+
+export function findBacklinks(notes: readonly Note[], target: Note | null) {
+  if (!target) return []
+  const title = normalizeNoteTarget(target.title)
+  const path = target.remotePath?.replace(/\\/g, "/").normalize("NFC")
+  return notes.filter((source) =>
+    source.id !== target.id && source.pendingOperation !== "delete" && source.outgoingLinks?.some((link) => {
+      if (typeof link === "string") return link === title
+      if (!source.remotePath || !path) return false
+      return resolveVaultAssetPath(source.remotePath, link.href)?.normalize("NFC") === path
+    }),
+  )
 }
 
 export function extractFrontmatter(content: string) {

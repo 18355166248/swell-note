@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test"
+import { pauseAttachmentWrites } from "./attachment-writes"
 
 // 本轮新增能力的真浏览器验证：纯 Markdown 源码模式切换、粘贴降级占位、附件队列。
 // 种在独立的离线 vault 里，不触碰真实笔记与云同步。
@@ -262,6 +263,8 @@ test.describe("Markdown 源码模式", () => {
     await page.locator(".cm-content:visible").first().click()
     await page.keyboard.press("Control+End")
     await page.keyboard.type("\n")
+    const body = page.locator(".editor-body:visible")
+    const beforePaste = await body.boundingBox()
 
     // 模拟 Word/飞书那种「HTML 里是本地图片 + 剪贴板另附真实文件」的粘贴。
     await page.evaluate(([base64]) => {
@@ -289,6 +292,9 @@ test.describe("Markdown 源码模式", () => {
     // 图片说明只出现在引用的 alt 槽里，不会出现「说明文字 + 引用里的说明」两份。
     expect(stored).toMatch(/!\[剪贴板图\.png\]\(\.\.\/attachments\/剪贴板图-\d+\.png\)/)
     expect(stored.match(/剪贴板图/g) ?? []).toHaveLength(2)
+    await expect(page.locator(".attachment-feedback, .attachment-queue")).toHaveCount(0)
+    expect(await body.boundingBox()).toEqual(beforePaste)
+    await expect(page.locator(".cm-content:visible").first()).toBeFocused()
   })
 
   test("文字 A → 图片 → 文字 B 的混合粘贴保持原顺序，引用不堆到末尾", async ({ page }, testInfo) => {
@@ -323,7 +329,110 @@ test.describe("Markdown 源码模式", () => {
     //  占位刚插进去就被替换掉了。它在单元测试里由 captureAttachmentInsertion 的用例精确锁住。）
     expect(stored).not.toContain("图片写入中")
     expect(stored).not.toContain("file:///C:/Users/e2e")
+    const editor = page.locator(".cm-content:visible").first()
+    await editor.press("ControlOrMeta+z")
+    await expect.poll(() => readStored(page)).toBe("")
+    await editor.press("ControlOrMeta+Shift+z")
+    await expect.poll(() => readStored(page)).toBe(stored)
+    await page.reload()
+    await openNote(page, mobile)
+    expect(await readStored(page)).toBe(stored)
   })
+})
+
+function pasteImage(page: Page, name: string, base64 = PNG_BUFFER.toString("base64")) {
+  return page.locator(".cm-content:visible").first().evaluate((element, image) => {
+    const transfer = new DataTransfer()
+    transfer.items.add(new File([Uint8Array.from(atob(image.base64), (c) => c.charCodeAt(0))], image.name, { type: "image/png" }))
+    element.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }))
+  }, { name, base64 })
+}
+
+test("在代码选区粘贴截图只提示一次，保留原选区供后续输入", async ({ page, isMobile }) => {
+  const original = "正文\n\n行内 `abcdefghij` 结束"
+  await seedNote(page, original, isMobile)
+  await page.locator(".cm-md-inline-code:visible").filter({ hasText: "abcdefghij" }).dblclick()
+  const selection = () => page.evaluate(() => window.getSelection()?.toString() ?? "")
+  const selected = await selection()
+  expect(selected).toBe("abcdefghij")
+  await pasteImage(page, "截图.png")
+  await expect(page.locator(".attachment-feedback [role=alert]")).toHaveText("代码范围内不能插入图片，请移到正文后再粘贴")
+  expect(await selection()).toBe(selected)
+  await page.getByRole("button", { name: "关闭粘贴提示" }).click()
+  expect(await selection()).toBe(selected)
+  // 再次遇到同一提示时，也能直接打字继续编辑。
+  await pasteImage(page, "再次粘贴.png")
+  await expect(page.locator(".attachment-feedback [role=alert]")).toBeVisible()
+  await page.keyboard.insertText("nextCode")
+  await expect(page.locator(".attachment-feedback")).toHaveCount(0)
+  await waitStoredDoc(page, (content) => content === original.replace(selected, "nextCode"))
+})
+
+test("粘贴截图时空图片可关闭提示，连续粘图和续写保持原顺序", async ({ page, isMobile }) => {
+  await seedNote(page, "", isMobile)
+  const editor = page.locator(".cm-content:visible").first()
+  await editor.click()
+  const body = page.locator(".editor-body:visible")
+  const beforePaste = await body.boundingBox()
+  await pasteImage(page, "空图.png", "")
+  const error = page.getByRole("alert").filter({ hasText: "剪贴板图片为空" })
+  await expect(error).toBeVisible()
+  expect(await body.boundingBox()).toEqual(beforePaste)
+  const errorBox = await error.boundingBox()
+  expect(errorBox!.y).toBeGreaterThan(beforePaste!.y + beforePaste!.height / 2)
+  await page.getByRole("button", { name: "关闭粘贴提示" }).click()
+  await expect(error).toHaveCount(0)
+
+  await expect(editor).toBeFocused()
+  const finishWrite = await pauseAttachmentWrites(page)
+  await pasteImage(page, "第一张.png")
+  await pasteImage(page, "第二张.png")
+  await page.keyboard.insertText("继续写")
+  await finishWrite("第一张.png")
+  await finishWrite("第二张.png")
+  await waitStoredDoc(page, (content) => /!\[第一张.png\][\s\S]*!\[第二张.png\][\s\S]*继续写$/.test(content))
+  await expect(page.locator(".attachment-feedback, .attachment-queue")).toHaveCount(0)
+  expect(await body.boundingBox()).toEqual(beforePaste)
+  await expect(editor).toBeFocused()
+  await page.keyboard.insertText("。")
+  await waitStoredDoc(page, (content) => content.endsWith("继续写。"))
+})
+
+test("查看附件时先看到需要处理的记录，长文件名和错误不挤走操作按钮", async ({ page, isMobile }) => {
+  await seedNote(page, "", isMobile)
+  const editor = page.locator(".cm-content:visible").first()
+  await editor.click()
+  const finishWrite = await pauseAttachmentWrites(page)
+  const name = "screenshot-" + "long-name-".repeat(12) + ".png"
+  await pasteImage(page, name)
+  await finishWrite(name, "读取失败 " + "x".repeat(120))
+  await expect(page.locator(".attachment-feedback")).toContainText("附件写入失败")
+  await pasteImage(page, "新图.png")
+  await finishWrite("新图.png")
+  await waitStoredDoc(page, (content) => content.includes("![新图.png]"))
+  // 当前笔记内主动重试截图，使用重新选择的光标，不能无条件追加到末尾。
+  await page.keyboard.press("ControlOrMeta+Home")
+  await page.getByRole("button", { name: "查看附件记录" }).click()
+  const dialog = page.getByRole("dialog", { name: "附件记录" })
+  const records = dialog.locator(".attachment-queue-batch")
+  await expect(records).toHaveCount(2)
+  await page.keyboard.press("Enter")
+  await expect(records).toHaveCount(2)
+  await expect(records.first()).toContainText(name)
+  const queue = dialog.locator(".attachment-queue")
+  expect(await queue.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1)
+  await records.first().getByRole("button", { name: "只重试失败的 1 个" }).click()
+  await expect(records.first()).toContainText("正在重试")
+  await expect(records).toHaveCount(2)
+  await finishWrite(name)
+  await expect(dialog.getByText("已写入（重试补上）")).toBeVisible()
+  await expect(records).toHaveCount(2)
+  await expect(records.first()).toContainText("重试记录（1）")
+  await page.keyboard.press("Escape")
+  await expect(editor).toBeFocused()
+  await expect(page.locator(".attachment-feedback")).toHaveCount(0)
+  await waitStoredDoc(page, (content) => content.includes(`![${name}]`))
+  expect(await readStored(page)).toMatch(/^!\[screenshot-[^\n]+\n!\[新图\.png\]/)
 })
 
 test("附件写入失败后编辑正文再重试，原位恢复且刷新后不残留失败占位", async ({ page, isMobile }) => {
@@ -345,6 +454,8 @@ test("附件写入失败后编辑正文再重试，原位恢复且刷新后不�
   await page.locator(".cm-content:visible").first().click()
   await page.keyboard.press("Control+Home")
   await page.keyboard.insertText("新增正文\n")
+  await expect(page.getByRole("alert").filter({ hasText: "附件写入失败" })).toBeVisible()
+  await page.getByRole("button", { name: "查看附件记录" }).click()
   await page.getByRole("button", { name: "只重试失败的 1 个", exact: true }).click()
   await waitStoredDoc(page, (content) => content.includes("![retry.png]") && !content.includes("图片写入失败"))
   const stored = await readStored(page)
@@ -353,6 +464,8 @@ test("附件写入失败后编辑正文再重试，原位恢复且刷新后不�
   expect(stored.indexOf("![retry.png]")).toBeLessThan(stored.indexOf("后文"))
   expect(stored.match(/!\[retry\.png\]/g)).toHaveLength(1)
   await expect(page.getByRole("button", { name: "重新插入引用", exact: true })).toHaveCount(0)
+  await page.getByRole("dialog", { name: "附件记录" }).getByRole("button", { name: "Close", exact: true }).click()
+  await expect(page.locator(".cm-content:visible").first()).toBeFocused()
   await page.reload()
   await openNote(page, isMobile)
   expect(await readStored(page)).toBe(stored)
@@ -407,4 +520,31 @@ test("同批部分原位替换、部分降级追加时保留两张引用且原�
   await page.reload()
   await openNote(page, isMobile)
   expect(await readStored(page)).toBe(stored)
+})
+
+test("写入时撤销再粘贴相同图片说明，只有第二批进入正文", async ({ page, isMobile }) => {
+  await seedNote(page, "原文", isMobile)
+  const editor = page.locator(".cm-content:visible").first()
+  const finishWrite = await pauseAttachmentWrites(page)
+  const paste = (name: string) => editor.evaluate((node, { base64, name }) => {
+    const transfer = new DataTransfer()
+    transfer.setData("text/html", '<p>说明</p><img src="file:///' + name + '" alt="相同">')
+    const png = Uint8Array.from(atob(base64), c => c.charCodeAt(0))
+    transfer.items.add(new File([png], name, { type: "image/png" }))
+    node.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: transfer }))
+  }, { base64: PNG_BUFFER.toString("base64"), name })
+
+  await editor.press("ControlOrMeta+End")
+  await paste("first.png")
+  await expect(editor).toContainText("图片写入中")
+  await editor.press("ControlOrMeta+z")
+  await expect(editor).not.toContainText("图片写入中")
+  await paste("second.png")
+  await expect(editor).toContainText("图片写入中")
+  await finishWrite("first.png")
+  await finishWrite("second.png")
+  await waitStoredDoc(page, content => content.includes("![second.png]"))
+  expect(await readStored(page)).not.toMatch(/first\.png|图片写入中/)
+  await editor.press("ControlOrMeta+z")
+  await expect.poll(() => readStored(page)).toBe("原文")
 })

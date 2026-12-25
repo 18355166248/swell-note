@@ -59,6 +59,38 @@ function setup(html: string, files: File[], write: AttachmentQueueOptions["write
 const oneImage = '<p>开头</p><p><img src="file:///a.png" alt="甲图"></p><p>结尾</p>'
 const twoImages = '<p><img src="file:///a.png" alt="甲图"></p><p>中间</p><p><img src="file:///b.png" alt="乙图"></p>'
 
+it("原文已标记失败，在另一篇笔记重试时一起清理旧失败说明", async () => {
+  let attempt = 0
+  const { queue, id, render, fallback, view } = setup(oneImage, [file("a.png")], async () => ++attempt === 1
+    ? { errors: ["网络失败"], markdown: "" } : { errors: [], markdown: reference("a.png") })
+  await until(() => queue.getSnapshot()[0].status === "failed")
+  const failedText = "甲图（图片写入失败：网络失败）"
+  expect(view.state.doc.toString()).toContain(failedText)
+  render("B", "另一篇正文")
+  fallback.mockReturnValue({ placed: true, notice: "已追加到甲" })
+  const retry = queue.retry(id)!
+  await until(() => queue.getSnapshot().find((batch) => batch.id === retry)?.status === "done")
+  expect(fallback).toHaveBeenCalledWith(target, reference("a.png") + "\n", [failedText])
+  expect(view.state.doc.toString()).toBe("另一篇正文")
+})
+
+it("切库期间失败无法清理占位，恢复可写后重试带回上次的占位", async () => {
+  const gate = deferred<{ errors: string[]; markdown: string }>()
+  let attempt = 0
+  const { queue, id, render, fallback } = setup(oneImage, [file("a.png")], async () =>
+    ++attempt === 1 ? gate.promise : { errors: [], markdown: reference("a.png") })
+  render("B", "其他库的笔记")
+  gate.resolve({ errors: ["网络失败"], markdown: "" })
+  await until(() => queue.getSnapshot()[0].status === "failed")
+  const leftover = ["甲图（图片写入中…）"]
+  expect(fallback).toHaveBeenCalledWith(target, "", leftover)
+  expect(queue.getSnapshot()[0].notice).toContain("占位未能清理")
+  fallback.mockReturnValue({ placed: true, notice: "已追加到甲" })
+  const retry = queue.retry(id)!
+  await until(() => queue.getSnapshot().find((batch) => batch.id === retry)?.status === "done")
+  expect(fallback).toHaveBeenLastCalledWith(target, reference("a.png") + "\n", leftover)
+})
+
 it("失败占位随正文编辑继续映射，多次重试后在原位替换", async () => {
   let attempt = 0
   const { queue, id, view } = setup(oneImage, [file("a.png")], async () => ++attempt < 3

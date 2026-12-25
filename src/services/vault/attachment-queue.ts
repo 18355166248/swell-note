@@ -70,6 +70,8 @@ export type AttachmentQueueInsertionStatus =
 export type AttachmentQueueBatch = {
   createdAt: number
   id: string
+  /** 同一批文件的所有重试都指向首次写入，供附件记录按批次展示。 */
+  retryOf?: string
   items: AttachmentQueueItem[]
   /** 正文插入结果，与 item 的文件写入结果独立。 */
   insertion: AttachmentQueueInsertionStatus
@@ -100,10 +102,12 @@ export type AttachmentQueueBatch = {
 /**
  * 正文里一处占位的落点令牌。
  *
- * 队列把它当**不透明值**传递：保存写失败的那些，重试时原样交回 `capture`。它的内部结构
- * 由创建它的编辑器定义——只有编辑器知道这个占位在正文里怎么随编辑映射位置。
+ * 队列保留写失败的令牌，重试时原样交回 `capture`。只有编辑器负责映射偏移；
+ * 切走后无法再捕获时，队列用占位原文清理旧提示。
  */
 export type AttachmentQueueSlot = {
+  /** 从其他笔记重试时，供原笔记清理仍未被用户改动的失败说明。 */
+  readonly placeholderText?: string
   /** 释放这个落点，不再参与书签映射。 */
   dispose: () => void
 }
@@ -126,6 +130,8 @@ export type AttachmentQueuePlacement = { markdown: string | null; reason?: strin
 export type AttachmentQueuePlacementResult = AttachmentQueuePlacement | null
 
 export type AttachmentQueuePlacementOutcome = {
+  /** 写入完成前撤销的粘贴，由真正重做该批次的编辑器通知队列停止补插。 */
+  onReplay?: (notify: () => void) => void
   /** 与输入逐项对应，补插只能重放 unplaced/dropped，不能靠批次汇总猜测。 */
   results: readonly ("inserted" | "unplaced" | "dropped" | null)[]
   /** 成功原位替换的条数。 */
@@ -215,8 +221,7 @@ export type AttachmentQueueOptions = {
   write: (target: AttachmentQueueTarget, files: File[]) => Promise<AttachmentWriteResult>
 }
 
-// 已结束的批次保留最近几条就好：它们只是「刚才那批成了/失败了」的凭据，
-// 攒太多会把编辑器顶下去，也可能让人误以为还有活在跑。
+// 普通历史只保留最近几条。仍需重试或补插的批次单独保留，直到恢复或手动移除。
 const MAX_SETTLED_BATCHES = 4
 
 type WrittenReference = { markdown: string; pending: boolean }
@@ -272,11 +277,21 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
     for (const listener of listeners) listener()
   }
 
-  // 只在新批次进来时裁一次，不用每次状态变化都重算已结束批次。
   function trimSettled() {
-    const settled = records.filter(canDismiss)
-    for (const record of settled.slice(0, Math.max(0, settled.length - MAX_SETTLED_BATCHES))) {
-      removeRecord(record)
+    const kept = new Set<BatchRecord>()
+    const settled = records.filter((record) => {
+      if (!canDismiss(record)) return false
+      // 同一批反复重试只需保住一个可用入口。原记录被手动移除后，重试记录仍可接手。
+      const source = record.retrySource ?? record
+      if (kept.has(source)) return true
+      if (!source.batch.items.some((item) => item.status === "failed") && !source.written.some((ref) => ref.pending)) return true
+      kept.add(source)
+      return false
+    })
+    // 近期重试只包含当时失败的文件，保留它的原记录才能显示完整批次。
+    const recentSources = new Set(settled.slice(-MAX_SETTLED_BATCHES).map((record) => record.retrySource))
+    for (const record of settled.slice(0, -MAX_SETTLED_BATCHES)) {
+      if (!recentSources.has(record)) removeRecord(record)
     }
   }
 
@@ -332,7 +347,12 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
       }
       source.batch.status = source.batch.items.some((item) => item.status === "failed") ? "failed"
         : source.batch.items.some((item) => item.status === "cancelled") ? "cancelled" : "done"
+      record.files.clear()
     }
+    // 重试只从原批次读取失败文件，已经成功或取消的图片无需随记录一起常驻。
+    const original = source ?? record
+    for (const item of original.batch.items) if (item.status !== "failed") original.files.delete(item.id)
+    trimSettled()
     emit()
   }
 
@@ -388,6 +408,12 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
     // 插入结果单独记在 batch.insertion 上，绝不与「文件写了几个」混为一谈：文件写成功而
     // 引用进不去正文时，用户拿到的是用不上的附件，这个事实不能被「已写入 N 个」盖掉。
     const outcome = applyPlacements(record, placements)
+    // 上次切库或只读时，原文占位可能未能清理。重试独占整条记录，把遗留项带到本次收尾；
+    // 若再次失效，settle 会把未清理的条目交还原记录。
+    if (record.retrySource?.leftover.length) {
+      outcome.leftover = [...record.retrySource.leftover, ...outcome.leftover]
+      record.retrySource.leftover = []
+    }
     record.reuse = failedSlots(record, outcome)
     record.leftover = outcome.leftover
     const references = placements.map((placement) => placement?.markdown
@@ -395,14 +421,11 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
     record.written = references.filter((reference): reference is WrittenReference => reference !== null)
     if (settled.length > 0) {
       applyInsertionResult(record, outcome, references)
-    } else if (outcome.leftover.length) {
-      cleanupCancelledPlaceholders(record, outcome.leftover)
-    } else if (batch.items.some((item) => item.status === "failed")) {
-      // 全批失败：占位已就地从「写入中…」改成失败原因，正文里没有过期的假消息。
-      if (!batch.items.some((item) => item.status === "cancelled")) {
-        appendNotice(batch, "写入失败，正文中的图片占位已标为失败")
-      }
+    } else if (record.reuse.size && batch.items.every((item) => item.status === "failed")) {
+      appendNotice(batch, "写入失败，正文中的图片占位已标为失败")
     }
+    // 降级追加会同时清理占位；其余情况（包括只失败或取消）也要结束原文的等待状态。
+    if (!outcome.unplaced && outcome.leftover.length) cleanupUnwrittenPlaceholders(record, outcome.leftover)
 
     const failed = batch.items.filter((item) => item.status === "failed").length
     if (record.cancelRequested) {
@@ -431,9 +454,14 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
       Boolean(placement?.markdown))
     const empty: AttachmentQueuePlacementOutcome = { results: placements.map((placement) => placement?.markdown ? "unplaced" : null), dropped: 0, leftover: [], placed: 0, slots: [], unplaced: "" }
     if (!record.insertion) {
-      // 没有书签（切走了、只读、笔记对不上）：所有写成功的引用都要走降级追加，
-      // 正文里若还留着占位，也要交给降级一并清理（此时不知道具体残留，按空处理）。
-      return { ...empty, unplaced: aggregate(unwritten) }
+      // 在其他笔记重试时没有可用编辑器，把旧失败说明与新引用交给原笔记一次性处理。
+      const leftover: string[] = []
+      for (const item of record.retryItems ?? []) {
+        const slot = record.retrySource?.reuse.get(item.id)
+        if (slot?.placeholderText) leftover.push(slot.placeholderText)
+        slot?.dispose()
+      }
+      return { ...empty, leftover, unplaced: aggregate(unwritten) }
     }
     try {
       return record.insertion.place(placements)
@@ -490,6 +518,12 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
     })
     // 部分占位被撤销时仍有待恢复引用，不能因为另一些成功就把整批报成全部插入。
     if (references.some((reference) => reference?.pending)) batch.insertion = "failed"
+    outcome.onReplay?.(() => {
+      for (const reference of references) if (reference) reference.pending = false
+      batch.insertion = "inserted"
+      batch.notice = undefined
+      emit()
+    })
     appendNotice(batch, notes.join("；"))
   }
 
@@ -503,18 +537,20 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
     return slots
   }
 
-  function cleanupCancelledPlaceholders(record: BatchRecord, leftover: readonly string[]) {
+  function cleanupUnwrittenPlaceholders(record: BatchRecord, leftover: readonly string[]) {
     try {
-      // 切走编辑器时只清理原笔记的取消占位，不追加空附件。切库/删除仍由 fallback 拒绝。
+      // 切走时只清理发起笔记的原文占位，切库或删除仍由 fallback 拒绝。
       const result = fallback(record.batch.target, "", leftover)
-      if (!result.placed) appendNotice(record.batch, "已取消，原笔记占位未能清理")
-    } catch { appendNotice(record.batch, "已取消，原笔记占位未能清理") }
+      if (result.placed) record.leftover = []
+      else appendNotice(record.batch, "原笔记中的图片占位未能清理")
+    } catch { appendNotice(record.batch, "原笔记中的图片占位未能清理") }
   }
 
   function cancelQueuedPlacements(record: BatchRecord) {
     // 等待中的批次不会进入 runBatch，也必须把正文的“写入中”占位收尾。
     const outcome = applyPlacements(record, record.batch.items.map(() => ({ markdown: null, cancelled: true })))
-    if (outcome.leftover.length) cleanupCancelledPlaceholders(record, outcome.leftover)
+    record.leftover = outcome.leftover
+    if (outcome.leftover.length) cleanupUnwrittenPlaceholders(record, outcome.leftover)
     // 取消重试后原失败项仍可重试，保留更新后的占位令牌。
     outcome.slots.forEach((slot, index) => { if (slot && record.retrySource) record.reuse.set(record.batch.items[index].id, slot) })
   }
@@ -545,6 +581,7 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
     const batch: AttachmentQueueBatch = {
       createdAt: Date.now(),
       id: `attachment-batch-${(sequence += 1)}`,
+      retryOf: retry?.source.batch.id,
       items: input.files.map((file) => ({
         id: `attachment-item-${(sequence += 1)}`,
         name: file.name || "附件",
@@ -579,7 +616,6 @@ export function createAttachmentQueue({ fallback, write }: AttachmentQueueOption
     const retrySlots = retry ? retry.items.map((item) => retry.source.reuse.get(item.id) ?? null) : undefined
     try { record.insertion = input.insertions.capture({ retry: Boolean(retry), slots: retrySlots }) } catch { /* 无法取得书签时走原笔记追加。 */ }
     records.push(record)
-    trimSettled()
     emit()
     void drain()
     return batch.id

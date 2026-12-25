@@ -15,7 +15,7 @@ export type TableInlineOptions = {
   onOpenWikiLink?: (target: string) => void
   onResolveAsset?: (source: string) => Promise<VaultAsset | null>
   // 单元格进入/退出编辑以及编辑中移动选区时，向工具栏汇报行内格式状态；null 表示离开单元格编辑。
-  onTableFormatState?: (state: { code: boolean; emphasis: boolean; strike: boolean; strong: boolean } | null) => void
+  onTableFormatState?: (state: { code: boolean; emphasis: boolean; strike: boolean; strong: boolean } | null, hasSelection?: boolean) => void
   tableStorageKey?: string
 }
 
@@ -229,6 +229,7 @@ export function appendMarkdownImage(
   registerObjectUrl?: (url: string) => void,
   cacheScope?: string,
   onStateChange?: (state: MarkdownImageLoadState) => void,
+  deferLocalRead = false,
 ) {
   const image = document.createElement("img")
   image.alt = alt
@@ -258,30 +259,42 @@ export function appendMarkdownImage(
 
   const resolveAsset = options.onResolveAsset
   const loading = appendAssetState(parent, alt ? `正在读取图片：${alt}` : "正在读取图片…")
-  const objectUrl = cacheScope
-    ? resolveCachedImageUrl(cacheScope, source, resolveAsset)
-    : resolveAsset(source).then((asset) => {
-      if (!asset) return null
-      const url = URL.createObjectURL(new Blob([new Uint8Array(asset.data).buffer], { type: asset.mimeType }))
-      registerObjectUrl?.(url)
-      return url
-    })
-  void objectUrl.then((url) => {
-    if (!url || !loading.isConnected) {
+  // 原生 lazy 只管已经有 src 的图片。本地附件还要先读磁盘或 WebDAV，
+  // 等占位进入外层滚动区附近再读，用户主动重试和不支持观察器的环境仍立即执行。
+  const load = () => {
+    const objectUrl = cacheScope
+      ? resolveCachedImageUrl(cacheScope, source, resolveAsset)
+      : resolveAsset(source).then((asset) => {
+        if (!asset) return null
+        const url = URL.createObjectURL(new Blob([new Uint8Array(asset.data).buffer], { type: asset.mimeType }))
+        registerObjectUrl?.(url)
+        return url
+      })
+    void objectUrl.then((url) => {
+      if (!url || !loading.isConnected) {
+        if (loading.isConnected) {
+          loading.textContent = alt ? `无法读取图片：${alt}` : "无法读取图片"
+          onStateChange?.("error")
+        }
+        return
+      }
+      image.src = url
+      loading.replaceWith(image)
+    }).catch(() => {
       if (loading.isConnected) {
         loading.textContent = alt ? `无法读取图片：${alt}` : "无法读取图片"
         onStateChange?.("error")
       }
-      return
-    }
-    image.src = url
-    loading.replaceWith(image)
-  }).catch(() => {
-    if (loading.isConnected) {
-      loading.textContent = alt ? `无法读取图片：${alt}` : "无法读取图片"
-      onStateChange?.("error")
-    }
-  })
+    })
+  }
+  if (!deferLocalRead || typeof IntersectionObserver === "undefined") return load()
+  const observer = new IntersectionObserver((entries) => {
+    if (!entries.some((entry) => entry.isIntersecting)) return
+    observer.disconnect()
+    if (loading.isConnected) load()
+  }, { root: null, rootMargin: "240px 0px" })
+  observer.observe(loading)
+  return observer
 }
 
 function appendAssetState(parent: HTMLElement, label: string) {

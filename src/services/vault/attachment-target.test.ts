@@ -72,7 +72,7 @@ describe("附件落点身份", () => {
     })
 
     expect(write).toHaveBeenCalledWith("webdav:/乙.md", "![图](attachments/图.png)\n")
-    expect(result).toEqual({ placed: true, notice: "「乙笔记」编辑器已切换，附件追加到了笔记末尾" })
+    expect(result).toEqual({ placed: true, notice: "附件已追加到「乙笔记」的笔记末尾" })
   })
 
   it("追加前清掉正文里残留的占位，别让「图片写入中…」永远留在笔记里", () => {
@@ -110,20 +110,38 @@ describe("附件落点身份", () => {
     expect(write.mock.calls[0][1]).toBe("\n\n他自己复制的：（图片写入中…）\n\n![图](attachments/图.png)\n")
   })
 
-  it("正文里已经没有占位时不额外写一次", () => {
+  it("取消后只清理仍在原文中的占位，不报告已追加附件", () => {
+    const write = vi.fn()
+    const result = resolveAttachmentFallback({
+      activeCacheId: "cache-a",
+      content: () => "开头（图片写入中…）结尾",
+      leftover: ["（图片写入中…）"],
+      markdown: "",
+      notes: [noteA],
+      target,
+      replaceContent: write,
+    })
+    expect(write.mock.calls).toEqual([["webdav:/甲.md", "开头结尾"]])
+    expect(result).toEqual({ placed: true, notice: "" })
+  })
+
+  it.each([
+    { markdown: "", writes: [] },
+    { markdown: "![图](attachments/图.png)\n", writes: [["webdav:/甲.md", "开头结尾\n\n![图](attachments/图.png)\n"]] },
+  ])("正文里已经没有占位时，只为实际追加的引用保存：$markdown", ({ markdown, writes }) => {
     const write = vi.fn()
     resolveAttachmentFallback({
       activeCacheId: "cache-a",
       content: () => "开头结尾",
       leftover: ["（图片写入中…）"],
-      markdown: "![图](attachments/图.png)\n",
+      markdown,
       notes: [noteA],
       target,
       replaceContent: write,
     })
 
     // 只为清理而写入会平白多出一次保存、多一条历史版本。
-    expect(write.mock.calls).toEqual([["webdav:/甲.md", "开头结尾\n\n![图](attachments/图.png)\n"]])
+    expect(write.mock.calls).toEqual(writes)
   })
 
   it("没有库（本地会话）时与 cacheId 为 null 的发起相匹配", () => {

@@ -64,7 +64,7 @@ export function FormattingToolbar({ canUndo = true, canRedo = true, editingTable
   // 标题选择器受控：光标落在哪级标题就显示哪级；切换行为不变（选完即触发 onFormat）。
   const headingValue = formatState?.heading ? "#".repeat(formatState.heading) : "body"
   const selectionMode = mobile && hasSelection
-  const { hint, run } = useSelectionActions(editorRef)
+  const { hint, run } = useSelectionActions(editorRef, selectionMode)
 
   if (selectionMode) {
     return (
