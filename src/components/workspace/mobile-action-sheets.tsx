@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react"
-import { Check, ChevronRight, FileText, Folder, FolderOpen, PencilLine, Pin, PinOff, Trash2 } from "lucide-react"
+import { ChevronRight, FileText, FolderOpen, PencilLine, Pin, PinOff, Trash2 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { MoveFolderTargets } from "./move-folder-targets"
 import type { VaultFolder } from "@/services/search/vault-folders"
 import type { Note } from "@/types/note"
 
@@ -84,8 +85,6 @@ export function MobileNoteActionSheet({ disabled, folders, note, onClose, onDele
 
   if (!note) return null
   const canManage = Boolean(note.remotePath && !note.readOnly && !disabled)
-  const currentFolder = note.folder === "根目录" ? null : note.folder ?? null
-  const moveTargets = folders.filter((folder) => folder.path !== "根目录")
 
   return (
     <Dialog onOpenChange={(open) => { if (!open) onClose() }} open>
@@ -111,14 +110,12 @@ export function MobileNoteActionSheet({ disabled, folders, note, onClose, onDele
         ) : view === "rename" ? (
           <Input autoFocus aria-label="新笔记标题" onChange={(event) => setTitle(event.target.value)} value={title} />
         ) : view === "move" ? (
-          <div className="mobile-move-targets">
-            <button disabled={currentFolder === null} onClick={() => { onClose(); onMove(note.id, null) }} type="button"><Folder /><span>根目录</span>{currentFolder === null ? <Check /> : <ChevronRight />}</button>
-            {moveTargets.map((folder) => (
-              <button disabled={currentFolder === folder.path} key={folder.path} onClick={() => { onClose(); onMove(note.id, folder.path) }} type="button">
-                <Folder /><span>{folder.path}</span>{currentFolder === folder.path ? <Check /> : <ChevronRight />}
-              </button>
-            ))}
-          </div>
+          <MoveFolderTargets
+            currentFolder={note.folder}
+            folders={folders}
+            mobile
+            onMove={(path) => { onClose(); onMove(note.id, path) }}
+          />
         ) : null}
         {view === "rename" || view === "delete" ? (
           <DialogFooter>

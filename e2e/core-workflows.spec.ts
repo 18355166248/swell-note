@@ -3,9 +3,9 @@ import { expect, test, type Page } from "@playwright/test"
 import { lockUnifiedCanvas, useUnifiedCanvas } from "./note-view-mode"
 import { createVaultBackup } from "../src/services/backup/vault-backup"
 
-async function seedCachedVault(page: Page, tags: string[] = []) {
+async function seedCachedVault(page: Page, tags: string[] = [], directories = ["测试"]) {
   await page.goto("/#/notes")
-  await page.evaluate(async (tags) => {
+  await page.evaluate(async ({ tags, directories }) => {
     const cacheId = "e2e-vault"
     const tagFrontmatter = tags.length ? `---\ntags: [${tags.join(", ")}]\n---\n\n` : ""
     const noteA = {
@@ -54,7 +54,7 @@ async function seedCachedVault(page: Page, tags: string[] = []) {
     const transaction = database.transaction(["vaults", "settings", "documents"], "readwrite")
     transaction.objectStore("vaults").put({
       activeNoteId: noteA.id,
-      directories: ["测试"],
+      directories,
       id: cacheId,
       label: "E2E 离线库",
       lastSyncedAt: Date.now(),
@@ -82,7 +82,7 @@ async function seedCachedVault(page: Page, tags: string[] = []) {
       transaction.onerror = () => reject(transaction.error)
     })
     database.close()
-  }, tags)
+  }, { tags, directories })
   await page.reload()
 }
 
@@ -248,6 +248,55 @@ test.describe("核心笔记流程", () => {
       return raw ? (JSON.parse(raw) as { noteViewMode?: string }).noteViewMode ?? null : null
     })
     expect(storedViewMode).toBe("locked")
+  })
+
+  test("桌面移动菜单支持路径搜索和键盘选择，移动后保留当前正文", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop-chrome")
+    await seedCachedVault(page, [], ["测试", "工作/API", "生活/API"])
+    const workspace = page.locator(".desktop-workspace:visible")
+    const row = workspace.locator(".note-list-row").filter({ hasText: "第二篇" })
+    await row.click()
+    await expect(workspace.getByText("正文 B", { exact: true }).first()).toBeVisible()
+    await row.click({ button: "right" })
+    await page.getByRole("menuitem", { name: "移动到文件夹" }).hover()
+    const search = page.getByRole("textbox", { name: "搜索目标文件夹" })
+    await expect(page.getByRole("menuitem", { name: "测试", exact: true })).toBeDisabled()
+    await search.fill("不存在")
+    await expect(page.getByText("未找到匹配的文件夹")).toBeVisible()
+    await search.fill("工作/")
+    await search.pressSequentially("api")
+    await expect(search).toBeFocused()
+    await expect(page.getByRole("menuitem", { name: "工作 / API" })).toBeVisible()
+    await search.press("ArrowDown")
+    await page.keyboard.press("ArrowUp")
+    await expect(search).toBeFocused()
+    await search.press("ArrowDown")
+    await page.keyboard.press("Enter")
+    await expect(search).toHaveCount(0)
+    await expect(page).toHaveURL(/%E5%B7%A5%E4%BD%9C%2FAPI%2F/)
+    await expect(workspace.getByRole("article").getByText("正文 B", { exact: true })).toBeVisible()
+  })
+
+  test("移动端长按面板可搜索目录，返回后清空筛选并保留当前目录禁用", async ({ page }, testInfo) => {
+    test.skip(testInfo.project.name !== "mobile-chrome")
+    await seedCachedVault(page, [], ["测试", "工作/API", "生活/API"])
+    const workspace = page.locator(".mobile-workspace:visible")
+    await workspace.getByText("测试", { exact: true }).first().click()
+    const row = workspace.locator(".mobile-edge-swipe-current .note-list-row").filter({ hasText: "第一篇" })
+    await row.click({ delay: 650 })
+    const sheet = page.getByRole("dialog")
+    await sheet.getByRole("button", { name: "移动到文件夹" }).click()
+    const search = sheet.getByRole("textbox", { name: "搜索目标文件夹" })
+    await search.fill("api")
+    await expect(sheet.getByRole("button", { name: "工作 / API" })).toBeVisible()
+    await expect(sheet.getByRole("button", { name: "生活 / API" })).toBeVisible()
+    await sheet.getByRole("button", { name: "返回" }).click()
+    await sheet.getByRole("button", { name: "移动到文件夹" }).click()
+    await expect(search).toHaveValue("")
+    await expect(sheet.getByRole("button", { name: "测试", exact: true })).toBeDisabled()
+    await sheet.getByRole("button", { name: "根目录" }).click()
+    await expect(sheet).toHaveCount(0)
+    await expect(workspace).toHaveAttribute("data-screen", "notes")
   })
 
   test("桌面端右键笔记与文件夹弹出自定义菜单并接上后续对话框", async ({ page }, testInfo) => {

@@ -1,3 +1,4 @@
+import { SYSTEM_ROOT_FOLDER_PATH } from "@/services/preferences/folder-order-preferences"
 import type { Note } from "@/types/note"
 
 export type VaultFolder = {
@@ -68,6 +69,17 @@ export function buildVaultFolders(notes: Note[], explicitDirectories: readonly s
   // Map 仍负责保留同级首次出现顺序，前序遍历保证每个子树紧跟父目录，不被其他根目录打断。
   for (const root of roots) appendFolderTree(root)
   return orderedFolders
+}
+
+export function getMoveFolderTargets(folders: VaultFolder[], query: string) {
+  // 界面路径使用带空格的分隔符，搜索也接受直接粘贴的文件系统路径。
+  const normalize = (value: string) => value.replace(/\s*\/\s*/g, "/").toLowerCase()
+  const keyword = normalize(query.trim())
+  const targets = folders.filter(({ path }) => path !== SYSTEM_ROOT_FOLDER_PATH)
+  const root = { path: null, label: SYSTEM_ROOT_FOLDER_PATH, depth: 0 }
+  return [root, ...targets].filter(({ path, label }) =>
+    !keyword || normalize(path ?? label).includes(keyword),
+  )
 }
 
 export function noteBelongsToFolder(note: Note, folderPath: string) {

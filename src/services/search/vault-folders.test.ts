@@ -4,6 +4,7 @@ import {
   buildVaultFolders,
   getDirectChildVaultFolders,
   getFolderAncestorPaths,
+  getMoveFolderTargets,
   getParentFolderPath,
   getVisibleVaultFolders,
   noteBelongsToFolder,
@@ -18,6 +19,24 @@ const notes = [
 ] as Note[]
 
 describe("vault folders", () => {
+  it("移动列表只保留一个虚拟根目录，沿用目录树顺序与层级", () => {
+    const folders = buildVaultFolders([], ["根目录", "工作/API/笔记", "生活/笔记"])
+    expect(getMoveFolderTargets(folders, "  ").map(({ path, depth }) => [path, depth])).toEqual([
+      [null, 0], ["工作", 0], ["工作 / API", 1], ["工作 / API / 笔记", 2], ["生活", 0], ["生活 / 笔记", 1],
+    ])
+    expect(getMoveFolderTargets(folders, "根目录")).toEqual([{ path: null, label: "根目录", depth: 0 }])
+    expect(getMoveFolderTargets([], "")).toHaveLength(1)
+  })
+
+  it("按中文名或忽略大小写的路径搜索，保留同名目录的真实路径", () => {
+    const folders = buildVaultFolders([], ["工作/API/笔记", "生活/笔记"])
+    const paths = (query: string) => getMoveFolderTargets(folders, query).map(({ path }) => path)
+    expect(paths("笔记")).toEqual(["工作 / API / 笔记", "生活 / 笔记"])
+    expect(paths(" 工作/api ")).toEqual(["工作 / API", "工作 / API / 笔记"])
+    expect(paths("Api / 笔")).toEqual(["工作 / API / 笔记"])
+    expect(paths("不存在")).toEqual([])
+  })
+
   it("按真实路径生成层级和递归计数", () => {
     const folders = buildVaultFolders(notes)
     expect(folders).toEqual([

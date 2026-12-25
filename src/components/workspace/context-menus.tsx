@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react"
-import { Check, FileText, Folder, FolderInput, FolderOpen, FolderPlus, PencilLine, Pin, PinOff, Plus, Search, Star, StarOff, Trash2 } from "lucide-react"
+import { FileText, FolderInput, FolderOpen, FolderPlus, PencilLine, Pin, PinOff, Plus, Search, Star, StarOff, Trash2 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import {
@@ -15,6 +15,7 @@ import {
 } from "@/components/ui/context-menu"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
+import { MoveFolderTargets } from "./move-folder-targets"
 import type { VaultFolder } from "@/services/search/vault-folders"
 import type { Note } from "@/types/note"
 
@@ -58,8 +59,6 @@ export function NoteRowContextMenu({ actions, children, note }: {
   const { disabled, folders, onMove, onOpen, onRequest, onTogglePin, onToggleStar } = actions
   // 只读笔记与画布没有可写路径，重命名、移动、删除对它们都无从执行。
   const canManage = Boolean(note.remotePath && !note.readOnly && !disabled)
-  const currentFolder = note.folder === "根目录" ? null : note.folder ?? null
-  const moveTargets = folders.filter((folder) => folder.path !== "根目录")
 
   return (
     <ContextMenu>
@@ -79,19 +78,8 @@ export function NoteRowContextMenu({ actions, children, note }: {
         </ContextMenuItem>
         <ContextMenuSub>
           <ContextMenuSubTrigger disabled={!canManage}><FolderInput />移动到文件夹</ContextMenuSubTrigger>
-          <ContextMenuSubContent className="max-h-72 overflow-y-auto">
-            <ContextMenuItem disabled={currentFolder === null} onSelect={() => onMove(note.id, null)}>
-              {currentFolder === null ? <Check /> : <Folder />}根目录
-            </ContextMenuItem>
-            {moveTargets.map((folder) => (
-              <ContextMenuItem
-                disabled={currentFolder === folder.path}
-                key={folder.path}
-                onSelect={() => onMove(note.id, folder.path)}
-              >
-                {currentFolder === folder.path ? <Check /> : <Folder />}{folder.path}
-              </ContextMenuItem>
-            ))}
+          <ContextMenuSubContent className="flex max-h-[min(22rem,var(--radix-context-menu-content-available-height))] w-72 flex-col">
+            <MoveFolderTargets currentFolder={note.folder} folders={folders} onMove={(path) => onMove(note.id, path)} />
           </ContextMenuSubContent>
         </ContextMenuSub>
         <ContextMenuSeparator />
