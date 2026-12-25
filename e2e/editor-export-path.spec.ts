@@ -41,6 +41,8 @@ test("桌面端从更多操作和右键导出最新正文，Web 不提供本机�
     Object.defineProperty(navigator, "clipboard", { value: undefined })
     document.execCommand = () => false
   })
+  // 等待更多菜单退场，避免同时命中两个同名的导出入口。
+  await expect(item).toHaveCount(0)
   await editor.click({ button: "right" })
   await item.click()
   await expect(page.getByLabel("导出路径")).toHaveValue("/tmp/测试 路径.md")
