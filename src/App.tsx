@@ -28,11 +28,13 @@ import { FolderOrderConflictDialog } from "@/components/workspace/folder-order-c
 import { hasSavedWebDavConfig, loadWebDavConfig, type WebDavConfig } from "@/lib/webdav-config"
 import { getNoteReturnRoute, getNotesListRoute } from "@/lib/note-routes"
 import {
+  isNoteMoveScopeCurrent,
   normalizeVaultPathIdentity,
   resolveRefreshedActiveNoteId,
   resolveRouteNoteId,
   resolveStableVaultNoteId,
   shouldAutoLoadRouteNote,
+  shouldSyncMovedNoteRoute,
 } from "@/lib/note-route-resolution"
 import { findMissingNoteSuggestions } from "@/lib/missing-note-suggestions"
 import {
@@ -361,6 +363,8 @@ function App() {
   const notesLibraryRouteMatch = useMatch("/notes")
   const folderRouteMatch = useMatch("/notes/folder/:folderPath")
   const noteRouteMatch = useMatch("/notes/:noteId")
+  const noteRouteMatchRef = useRef(noteRouteMatch)
+  noteRouteMatchRef.current = noteRouteMatch
   const viewRouteMatch = useMatch("/notes/view/:view")
   const isNotesLibraryRoute = notesLibraryRouteMatch !== null
   const mobileScreen = noteRouteMatch ? "editor" as const
@@ -3368,6 +3372,11 @@ function App() {
       setVaultError("笔记仍在保存，请稍后再移动")
       return
     }
+    const origin = { cacheId: activeCacheMeta?.id ?? null, session: adapter }
+    const isCurrent = () => isNoteMoveScopeCurrent(origin, {
+      cacheId: activeCacheIdRef.current,
+      session: assetResolverContextRef.current.vaultSession,
+    })
     const pathSegments = note.remotePath.split("/").filter(Boolean)
     const normalizedTitle = requestedTitle?.trim().replace(/[\\/:*?"<>|]/g, "-")
     const filename = normalizedTitle ? `${normalizedTitle}.md` : pathSegments[pathSegments.length - 1]
@@ -3383,17 +3392,33 @@ function App() {
     const { repairs: detectedRepairs, unavailableCount } = await prepareMarkdownLinkRepairs([
       { fromPath: note.remotePath, toPath: storageTargetPath },
     ])
+    if (!isCurrent() || !notesRef.current.some((current) => current.id === note.id)) return
     const affectedLinkCount = detectedRepairs.reduce((total, repair) => total + repair.changedCount, 0)
     // 相对链接修复可能涉及其他笔记正文，必须在用户看到影响范围并确认后才写入工作副本。
     const linkRepairs = detectedRepairs.length > 0 && window.confirm(
       `移动后检测到 ${detectedRepairs.length} 篇笔记中的 ${affectedLinkCount} 个相对链接需要更新，是否一并修复？`,
     ) ? detectedRepairs : []
     const repairsByNoteId = new Map(linkRepairs.map((repair) => [repair.noteId, repair]))
+    const prepareRouteMove = (nextId: string) => {
+      const currentLocation = locationRef.current
+      const syncRoute = shouldSyncMovedNoteRoute({
+        availableIds: notesRef.current.map((current) => current.id),
+        movedNoteId: note.id,
+        navigateAfter,
+        routeNoteId: noteRouteMatchRef.current?.params.noteId,
+        sameLocation: currentLocation.key === location.key,
+      })
+      if (syncRoute) pendingNoteRouteMove.current = { from: note.id, to: nextId }
+      return () => {
+        setActiveNoteId((current) => (syncRoute || current === note.id ? nextId : current))
+        if (syncRoute) navigate(`/notes/${encodeURIComponent(nextId)}`, { replace: true, state: currentLocation.state })
+      }
+    }
 
     if (note.pendingOperation === "create") {
       const nextId = `webdav:${storageTargetPath}`
       // 尚未上传的新笔记移动时只改本地目标路径，不会产生任何远端 MOVE 请求。
-      if (navigateAfter) pendingNoteRouteMove.current = { from: note.id, to: nextId }
+      const finishRouteMove = prepareRouteMove(nextId)
       setNotes((current) => current.map((candidate) => {
         const repaired = applyWebDavLinkRepairs(candidate, repairsByNoteId)
         return candidate.id === note.id
@@ -3418,20 +3443,19 @@ function App() {
         }
         return next
       })
-      if (navigateAfter || activeNoteId === note.id) setActiveNoteId(nextId)
       if (activeCacheMeta?.sourceKind === "webdav") {
         void remapVaultAttachmentNoteId(activeCacheMeta.id, note.id, nextId)
       }
       if (activeCacheMeta) void remapNoteVersions(activeCacheMeta.id, note.id, nextId)
       if (unavailableCount > 0) setVaultError(`已移动；另有 ${unavailableCount} 篇未缓存正文，暂无法检查其中的相对链接`)
-      if (navigateAfter) navigate(`/notes/${encodeURIComponent(nextId)}`, { replace: true })
+      finishRouteMove()
       return
     }
 
     if (isWebDavNote) {
       const nextId = `webdav:${storageTargetPath}`
       // 已存在的云端笔记先记录原路径；真正 MOVE 仅由显式同步触发并携带 ETag 条件。
-      if (navigateAfter) pendingNoteRouteMove.current = { from: note.id, to: nextId }
+      const finishRouteMove = prepareRouteMove(nextId)
       setNotes((current) => current.map((candidate) => {
         const repaired = applyWebDavLinkRepairs(candidate, repairsByNoteId)
         return candidate.id === note.id
@@ -3461,13 +3485,12 @@ function App() {
         }
         return next
       })
-      if (navigateAfter || activeNoteId === note.id) setActiveNoteId(nextId)
       if (activeCacheMeta?.sourceKind === "webdav") {
         void remapVaultAttachmentNoteId(activeCacheMeta.id, note.id, nextId)
       }
       if (activeCacheMeta) void remapNoteVersions(activeCacheMeta.id, note.id, nextId)
       if (unavailableCount > 0) setVaultError(`已移动；另有 ${unavailableCount} 篇未缓存正文，暂无法检查其中的相对链接`)
-      if (navigateAfter) navigate(`/notes/${encodeURIComponent(nextId)}`, { replace: true })
+      finishRouteMove()
       return
     }
 
@@ -3480,6 +3503,7 @@ function App() {
     setVaultError(null)
     try {
       const result = await adapter.moveTextFile(note.remotePath, storageTargetPath)
+      if (!isCurrent()) return
       const nextId = `${adapter.kind}:${result.path}`
       revisionByPathRef.current.delete(note.remotePath)
       revisionByPathRef.current.set(result.path, result.revision)
@@ -3491,17 +3515,19 @@ function App() {
             ? result.revision
             : revisionByPathRef.current.get(repair.oldPath)
           const writeResult = await adapter.writeTextFile?.(repair.newPath, repair.content, expectedRevision)
+          if (!isCurrent()) return
           if (!writeResult) continue
           revisionByPathRef.current.delete(repair.oldPath)
           revisionByPathRef.current.set(repair.newPath, writeResult.revision)
           writtenRepairs.set(repair.noteId, { content: repair.content, revision: writeResult.revision })
         } catch (error) {
+          if (!isCurrent()) return
           setVaultError(error instanceof Error
             ? `笔记已移动，但修复相对链接时失败：${error.message}`
             : "笔记已移动，但部分相对链接修复失败")
         }
       }
-      if (navigateAfter) pendingNoteRouteMove.current = { from: note.id, to: nextId }
+      const finishRouteMove = prepareRouteMove(nextId)
       setNotes((current) => current.map((candidate) => {
         const written = writtenRepairs.get(candidate.id)
         const repaired = written
@@ -3536,12 +3562,11 @@ function App() {
         next[nextId] = { status: "saved" }
         return next
       })
-      if (navigateAfter || activeNoteId === note.id) setActiveNoteId(nextId)
       if (activeCacheMeta) void remapNoteVersions(activeCacheMeta.id, note.id, nextId)
       if (unavailableCount > 0) setVaultError(`已移动；另有 ${unavailableCount} 篇正文不可读取，暂无法检查其中的相对链接`)
-      if (navigateAfter) navigate(`/notes/${encodeURIComponent(nextId)}`, { replace: true })
+      finishRouteMove()
     } catch (error) {
-      setVaultError(error instanceof Error ? error.message : "移动笔记失败")
+      if (isCurrent()) setVaultError(error instanceof Error ? error.message : "移动笔记失败")
     } finally {
       setIsManagingNote(false)
     }

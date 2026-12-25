@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest"
 
 import {
+  isNoteMoveScopeCurrent,
   normalizeVaultPathIdentity,
   resolveRefreshedActiveNoteId,
   resolveRouteNoteId,
   resolveStableVaultNoteId,
   stableNoteRenderIdentity,
   shouldAutoLoadRouteNote,
+  shouldSyncMovedNoteRoute,
 } from "./note-route-resolution"
 
 describe("note route resolution", () => {
@@ -85,5 +87,52 @@ describe("note route resolution", () => {
     expect(shouldAutoLoadRouteNote({ contentLoaded: false, hasLoadError: false, isLoading: true })).toBe(false)
     expect(shouldAutoLoadRouteNote({ contentLoaded: false, hasLoadError: true, isLoading: false })).toBe(false)
     expect(shouldAutoLoadRouteNote({ contentLoaded: true, hasLoadError: false, isLoading: false })).toBe(false)
+  })
+
+  describe("moving or renaming a note", () => {
+    const id = "webdav:/Swell/目录/Note.md"
+    const other = "webdav:/Swell/目录/Other.md"
+    const move = { availableIds: [id, other], movedNoteId: id, navigateAfter: false, sameLocation: true }
+
+    it("follows the routed note for list actions and legacy encoded links", () => {
+      expect(shouldSyncMovedNoteRoute({ ...move, routeNoteId: id })).toBe(true)
+      expect(shouldSyncMovedNoteRoute({ ...move, routeNoteId: encodeURIComponent(id) })).toBe(true)
+      expect(shouldSyncMovedNoteRoute(move)).toBe(false)
+    })
+
+    it("prefers exact filenames when a literal percent escape and a space coexist", () => {
+      const space = "tauri:foo bar.md"
+      const literal = "tauri:foo%20bar.md"
+      const availableIds = [space, literal]
+      expect(shouldSyncMovedNoteRoute({ ...move, availableIds, movedNoteId: space, routeNoteId: literal })).toBe(false)
+      expect(shouldSyncMovedNoteRoute({ ...move, availableIds, movedNoteId: literal, routeNoteId: space })).toBe(false)
+      expect(shouldSyncMovedNoteRoute({ ...move, availableIds, movedNoteId: literal, routeNoteId: literal })).toBe(true)
+    })
+
+    it.each([other, "webdav:/Swell/目录/note.md", id + ".bak", "tauri:/Swell/目录/Note.md"])(
+      "does not redirect a different path or adapter %s",
+      (routeNoteId) => {
+        expect(shouldSyncMovedNoteRoute({ ...move, routeNoteId })).toBe(false)
+      },
+    )
+
+    it("respects the page reached while an editor move was pending", () => {
+      const editor = { ...move, navigateAfter: true }
+      expect(shouldSyncMovedNoteRoute(editor)).toBe(true)
+      expect(shouldSyncMovedNoteRoute({ ...editor, sameLocation: false })).toBe(false)
+      expect(shouldSyncMovedNoteRoute({ ...editor, sameLocation: false, routeNoteId: other })).toBe(false)
+      expect(shouldSyncMovedNoteRoute({ ...move, sameLocation: false, routeNoteId: id })).toBe(true)
+    })
+
+    it("rejects a switched cache or reconnected session, including offline caches", () => {
+      const origin = { cacheId: "a", session: {} }
+      expect(isNoteMoveScopeCurrent(origin, { ...origin })).toBe(true)
+      expect(isNoteMoveScopeCurrent(origin, { ...origin, cacheId: "b" })).toBe(false)
+      expect(isNoteMoveScopeCurrent(origin, { ...origin, session: {} })).toBe(false)
+      expect(isNoteMoveScopeCurrent(origin, { ...origin, session: null })).toBe(false)
+      const offline = { cacheId: "a", session: null }
+      expect(isNoteMoveScopeCurrent(offline, { ...offline })).toBe(true)
+      expect(isNoteMoveScopeCurrent(offline, { ...offline, cacheId: "b" })).toBe(false)
+    })
   })
 })

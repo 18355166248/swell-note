@@ -74,6 +74,32 @@ export function shouldAutoLoadRouteNote({
   return !contentLoaded && !hasLoadError && !isLoading
 }
 
+type NoteMoveScope = { cacheId: string | null; session: object | null }
+
+export function isNoteMoveScopeCurrent(origin: NoteMoveScope, current: NoteMoveScope) {
+  // 同一库重新连接时缓存 ID 不变，旧适配器的结果也不能写回新会话。
+  return origin.cacheId === current.cacheId && origin.session === current.session
+}
+
+export function shouldSyncMovedNoteRoute({
+  availableIds,
+  movedNoteId,
+  navigateAfter,
+  routeNoteId,
+  sameLocation,
+}: {
+  availableIds: Iterable<string>
+  movedNoteId: string
+  navigateAfter: boolean
+  routeNoteId?: string
+  sameLocation: boolean
+}) {
+  // 等待期间可能切到其他详情或列表。只有留在原页面时才允许编辑器主动打开详情。
+  if (!routeNoteId) return navigateAfter && sameLocation
+  // 必须在改 ID 前用完整列表精确匹配，避免把文件名里的字面量 %20 当成另一篇的空格。
+  return resolveRouteNoteId(routeNoteId, availableIds) === movedNoteId
+}
+
 function normalizeRouteNoteId(value: string) {
   return normalizeVaultPathIdentity(value)
 }
