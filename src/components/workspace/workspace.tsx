@@ -128,7 +128,8 @@ import { MobileLinkSheet, type LinkSheetState } from "@/components/workspace/mob
 import { SelectionActionBar } from "@/components/workspace/selection-action-bar"
 import { DocumentContextMenu } from "@/components/workspace/document-context-menu"
 import { isSelectionDismissTap, keepsSelectionAlive, type PointerOrigin } from "@/components/workspace/selection-dismiss"
-import { registerDesktopShortcuts, hasOpenModal, isTextEntryElement } from "@/components/workspace/shortcut-scope"
+import { MoveFolderTargets } from "@/components/workspace/move-folder-targets"
+import { registerDesktopShortcuts, hasOpenModal, isTextEntryElement, type NoteShortcut } from "@/components/workspace/shortcut-scope"
 import {
   ContextMenuRequestDialog,
   NoteListContextMenu,
@@ -336,17 +337,6 @@ export function Workspace(props: WorkspaceProps) {
   }, [activeNoteUsesSpecialPreview, props.activeNote?.id, props.noteViewMode, props.onNoteViewModeChange])
 
   useEffect(() => {
-    return registerDesktopShortcuts({
-      canCreateNote: props.canCreateNote,
-      isCreatingNote: props.isCreatingNote,
-      isRefreshingVault: props.isRefreshingVault,
-      onCreateNote: props.onCreateNote,
-      onRefreshVault: props.onRefreshVault,
-      onOpenSearch: openGlobalSearch,
-    })
-  }, [openGlobalSearch, props.canCreateNote, props.isCreatingNote, props.isRefreshingVault, props.onCreateNote, props.onRefreshVault])
-
-  useEffect(() => {
     const ancestors = getFolderAncestorPaths(props.selectedFolder)
     if (ancestors.length === 0) return
     // 地址直达深层目录时展开祖先保证选中项可见；之后仍允许用户主动折叠。
@@ -441,6 +431,11 @@ type FolderTreeProps = {
   visibleFolders: VaultFolder[]
 }
 
+type ShortcutRequest = { cacheId: string | null } & (
+  | Extract<ContextMenuRequest, { note: Note }>
+  | { kind: "note-move"; note: Note }
+)
+
 function DesktopWorkspace(props: WorkspaceProps & FolderTreeProps) {
   const [paneWidths, setPaneWidths] = useState(() => {
     const preferences = loadUiPreferences()
@@ -469,6 +464,33 @@ function DesktopWorkspace(props: WorkspaceProps & FolderTreeProps) {
     && props.activeNote
     && isExcalidrawMarkdown(props.activeNote.content),
   )
+  const [shortcut, setShortcut] = useState<ShortcutRequest | null>(null)
+  const requestShortcut = useStableCallback((kind: NoteShortcut) => {
+    if (props.activeNote) setShortcut({ kind, note: props.activeNote, cacheId: props.activeCacheId })
+  })
+  const canManageCurrent = Boolean(props.activeNote?.remotePath && !props.activeNote.readOnly
+    && !props.activeNoteLoading && !props.activeNoteLoadError && !props.missingNoteRoute
+    && !props.isManagingNote && !props.isCreatingNote && !props.isRefreshingVault && !props.isOpeningVault
+    && props.saveState.status !== "saving" && !immersiveExcalidraw)
+  // 切换笔记或库时丢弃尚未确认的操作，避免误操作新目标。
+  const currentShortcut = canManageCurrent && shortcut && shortcut.cacheId === props.activeCacheId
+    && shortcut.note.id === props.activeNoteId ? shortcut : null
+  useEffect(() => {
+    if (shortcut && !currentShortcut) setShortcut(null)
+  }, [shortcut, currentShortcut])
+
+  useEffect(() => {
+    return registerDesktopShortcuts({
+      canCreateNote: props.canCreateNote,
+      isCreatingNote: props.isCreatingNote,
+      isRefreshingVault: props.isRefreshingVault,
+      onCreateNote: props.onCreateNote,
+      onRefreshVault: props.onRefreshVault,
+      onOpenSearch: props.onOpenGlobalSearch,
+      onManageNote: canManageCurrent ? requestShortcut : undefined,
+    })
+  }, [canManageCurrent, requestShortcut, props.onOpenGlobalSearch, props.canCreateNote, props.isCreatingNote, props.isRefreshingVault, props.onCreateNote, props.onRefreshVault])
+
   // 右键菜单里的重命名、删除都要接着弹对话框；请求集中放在工作区，行随虚拟列表回收也不会打断。
   const [contextRequest, setContextRequest] = useState<ContextMenuRequest | null>(null)
   // 与移动端长按面板一致：只有笔记正在被重命名/移动/删除时才禁用，同步刷新不挡住菜单。
@@ -679,15 +701,30 @@ function DesktopWorkspace(props: WorkspaceProps & FolderTreeProps) {
           allowSyncEditing={props.syncEditableCacheId === props.activeCacheId}
         />
       ) : <EmptyNoteEditor canCreateNote={props.canCreateNote} canRefresh={Boolean(props.activeCacheId)} hasNotes={props.totalNoteCount > 0} isLoading={props.isRefreshingVault} missing={props.missingNoteRoute} onBack={props.missingNoteRoute ? () => { void props.onMobileBack("/notes/view/all", false) } : undefined} onOpenSettings={props.onOpenSettings} onRefresh={props.onRefreshVault} onSelectNote={props.onSelectNote} suggestions={props.missingNoteSuggestions} />}
+      {currentShortcut?.kind === "note-move" ? (
+        <Dialog open onOpenChange={(open) => { if (!open) setShortcut(null) }}>
+          <DialogContent className="max-h-[80dvh] grid-rows-[auto_auto_minmax(0,1fr)_auto]">
+            <DialogHeader>
+              <DialogTitle>移动到文件夹</DialogTitle>
+              <DialogDescription className="wrap-anywhere">为“{currentShortcut.note.title}”选择目标目录。</DialogDescription>
+            </DialogHeader>
+            <MoveFolderTargets currentFolder={currentShortcut.note.folder} folders={props.folders} variant="dialog" onMove={(path) => {
+              setShortcut(null)
+              props.onMoveNoteById(currentShortcut.note.id, path)
+            }} />
+            <DialogFooter><Button onClick={() => setShortcut(null)} variant="ghost">取消</Button></DialogFooter>
+          </DialogContent>
+        </Dialog>
+      ) : null}
       <ContextMenuRequestDialog
         folderMode={props.folderManagementMode}
-        onClose={() => setContextRequest(null)}
+        onClose={() => { setContextRequest(null); setShortcut(null) }}
         onCreateFolder={props.onCreateFolder}
         onDeleteFolder={props.onDeleteFolder}
-        onDeleteNote={props.onDeleteNoteById}
+        onDeleteNote={currentShortcut?.kind === "note-delete" ? props.onDeleteNote : props.onDeleteNoteById}
         onRenameFolder={props.onRenameFolder}
         onRenameNote={props.onRenameNoteById}
-        request={contextRequest}
+        request={currentShortcut && currentShortcut.kind !== "note-move" ? currentShortcut : contextRequest}
       />
     </div>
   )

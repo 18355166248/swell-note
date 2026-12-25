@@ -113,7 +113,7 @@ export function MobileNoteActionSheet({ disabled, folders, note, onClose, onDele
           <MoveFolderTargets
             currentFolder={note.folder}
             folders={folders}
-            mobile
+            variant="sheet"
             onMove={(path) => { onClose(); onMove(note.id, path) }}
           />
         ) : null}

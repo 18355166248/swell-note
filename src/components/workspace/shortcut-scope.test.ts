@@ -93,3 +93,81 @@ describe("desktop shortcut ownership", () => {
     }
   })
 })
+
+describe("桌面笔记管理快捷键", () => {
+  function listen(enabled = true) {
+    const onManageNote = vi.fn()
+    const dispose = registerDesktopShortcuts({
+      canCreateNote: true, isCreatingNote: false, isRefreshingVault: false,
+      onCreateNote: vi.fn(), onRefreshVault: vi.fn(), onOpenSearch: vi.fn(),
+      onManageNote: enabled ? onManageNote : undefined,
+    })
+    return { dispose, onManageNote }
+  }
+
+  function press(key: string, init: KeyboardEventInit = {}, target: Element = document.body) {
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init })
+    target.dispatchEvent(event)
+    return event.defaultPrevented
+  }
+
+  afterEach(() => vi.unstubAllGlobals())
+
+  it("只接管 F2、Shift+F2 和 Delete，卸载后释放监听", () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: false }))
+    const { dispose, onManageNote } = listen()
+    try {
+      document.body.innerHTML = '<button class="note-list-row" data-active="true"><span>当前</span></button><div role="listbox" hidden></div>'
+      expect(press("F2", {}, document.querySelector("span")!)).toBe(true)
+      expect(press("F2", { shiftKey: true })).toBe(true)
+      expect(press("Delete")).toBe(true)
+      expect(onManageNote.mock.calls.flat()).toEqual(["note-rename", "note-move", "note-delete"])
+      for (const init of [{ altKey: true }, { ctrlKey: true }, { metaKey: true }, { repeat: true }, { isComposing: true }]) {
+        expect(press("F2", init)).toBe(false)
+      }
+      expect(press("Backspace")).toBe(false)
+      expect(press("Delete", { shiftKey: true })).toBe(false)
+      expect(onManageNote).toHaveBeenCalledTimes(3)
+    } finally {
+      dispose()
+    }
+    expect(press("F2")).toBe(false)
+  })
+
+  it("不接管正文、输入控件、未打开的行、菜单或确认框", () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: false }))
+    const { dispose, onManageNote } = listen()
+    try {
+      document.body.innerHTML = '<article class="note-editor"><input><textarea></textarea><select></select><div contenteditable="true"><span></span></div><div class="cm-editor"></div></article><button class="note-list-row" data-active="false"></button>'
+      for (const element of document.querySelectorAll("input, textarea, select, span, .cm-editor, button")) {
+        expect(press("F2", {}, element)).toBe(false)
+        expect(press("Delete", {}, element)).toBe(false)
+      }
+      for (const role of ["menu", "dialog", "alertdialog", "listbox"]) {
+        document.body.innerHTML = `<div role="${role}"></div>`
+        expect(press("F2", { shiftKey: true })).toBe(false)
+      }
+      expect(onManageNote).not.toHaveBeenCalled()
+    } finally {
+      dispose()
+    }
+  })
+
+  it("移动布局和不可管理状态不拦截原按键", () => {
+    vi.stubGlobal("matchMedia", () => ({ matches: true }))
+    const mobile = listen()
+    try {
+      expect(press("F2")).toBe(false)
+      expect(mobile.onManageNote).not.toHaveBeenCalled()
+    } finally {
+      mobile.dispose()
+    }
+    vi.stubGlobal("matchMedia", () => ({ matches: false }))
+    const disabled = listen(false)
+    try {
+      expect(press("Delete")).toBe(false)
+    } finally {
+      disabled.dispose()
+    }
+  })
+})

@@ -6,16 +6,18 @@ import { Input } from "@/components/ui/input"
 import { SYSTEM_ROOT_FOLDER_PATH } from "@/services/preferences/folder-order-preferences"
 import { getMoveFolderTargets, type VaultFolder } from "@/services/search/vault-folders"
 
-export function MoveFolderTargets({ currentFolder, folders, mobile, onMove }: {
+export function MoveFolderTargets({ currentFolder, folders, onMove, variant = "menu" }: {
   currentFolder?: string | null
   folders: VaultFolder[]
-  mobile?: boolean
+  variant?: "menu" | "sheet" | "dialog"
   onMove: (path: string | null) => void
 }) {
+  const mobile = variant === "sheet"
+  const dialog = variant === "dialog"
   const [query, setQuery] = useState("")
   const input = useRef<HTMLInputElement>(null)
   const list = useRef<HTMLDivElement>(null)
-  const firstEnabledItem = () => list.current?.querySelector<HTMLElement>('[role="menuitem"]:not([data-disabled])')
+  const firstEnabledItem = () => list.current?.querySelector<HTMLElement>(dialog ? "button:enabled" : '[role="menuitem"]:not([data-disabled])')
   const targets = getMoveFolderTargets(folders, query)
   const searching = Boolean(query.trim())
   const current = currentFolder === SYSTEM_ROOT_FOLDER_PATH ? null : currentFolder ?? null
@@ -27,7 +29,7 @@ export function MoveFolderTargets({ currentFolder, folders, mobile, onMove }: {
       onChange={(event) => setQuery(event.target.value)}
       onKeyDown={mobile ? undefined : (event) => {
         // 输入、光标移动与中文选词不能触发 Radix 菜单的首字母跳转或关闭子菜单。
-        if (event.key === "Escape") return
+        if (event.key === "Escape" || (dialog && event.key === "Tab")) return
         event.stopPropagation()
         if (event.nativeEvent.isComposing) return
         if (event.key === "ArrowDown" || event.key === "Tab") {
@@ -46,12 +48,22 @@ export function MoveFolderTargets({ currentFolder, folders, mobile, onMove }: {
         const name = path ?? label
         const indent = searching ? 0 : Math.min(depth, 8) * 12
         const text = <span className="min-w-0 whitespace-normal! wrap-anywhere">{searching ? name : label}</span>
-        return mobile ? (
+        return mobile || dialog ? (
           <button
             aria-label={name}
+            className={dialog ? "flex w-full items-center gap-2 rounded-md py-2 pr-2 text-left hover:bg-accent focus-visible:bg-accent disabled:opacity-50 [&_svg]:size-4 [&_svg]:shrink-0 [&_svg:last-child]:ml-auto" : undefined}
             disabled={selected}
             key={name}
             onClick={() => onMove(path)}
+            onKeyDown={!dialog ? undefined : (event) => {
+              if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return
+              event.preventDefault()
+              const buttons = Array.from(list.current?.querySelectorAll("button:enabled") ?? [])
+              const index = buttons.indexOf(event.currentTarget)
+              const next = buttons[index + (event.key === "ArrowDown" ? 1 : -1)]
+              if (next instanceof HTMLElement) next.focus()
+              else if (event.key === "ArrowUp") input.current?.focus()
+            }}
             style={{ paddingLeft: 18 + indent }}
             type="button"
           >

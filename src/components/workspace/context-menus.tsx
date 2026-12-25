@@ -74,10 +74,10 @@ export function NoteRowContextMenu({ actions, children, note }: {
         </ContextMenuItem>
         <ContextMenuSeparator />
         <ContextMenuItem disabled={!canManage} onSelect={() => onRequest({ kind: "note-rename", note })}>
-          <PencilLine />重命名…
+          <PencilLine />重命名…<kbd aria-hidden="true" className="ml-auto pl-4 text-xs text-muted-foreground">F2</kbd>
         </ContextMenuItem>
         <ContextMenuSub>
-          <ContextMenuSubTrigger disabled={!canManage}><FolderInput />移动到文件夹</ContextMenuSubTrigger>
+          <ContextMenuSubTrigger disabled={!canManage}><FolderInput />移动到文件夹<kbd aria-hidden="true" className="ml-auto pl-4 text-xs text-muted-foreground">Shift+F2</kbd></ContextMenuSubTrigger>
           <ContextMenuSubContent className="flex max-h-[min(22rem,var(--radix-context-menu-content-available-height))] w-72 flex-col">
             <MoveFolderTargets currentFolder={note.folder} folders={folders} onMove={(path) => onMove(note.id, path)} />
           </ContextMenuSubContent>
@@ -88,7 +88,7 @@ export function NoteRowContextMenu({ actions, children, note }: {
           onSelect={() => onRequest({ kind: "note-delete", note })}
           variant="destructive"
         >
-          <Trash2 />删除笔记
+          <Trash2 />删除笔记<kbd aria-hidden="true" className="ml-auto pl-4 text-xs text-muted-foreground">Delete</kbd>
         </ContextMenuItem>
       </ContextMenuContent>
     </ContextMenu>
